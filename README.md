@@ -1,4 +1,34 @@
-# GigLens 4.6.0 — Safari reliability
+# GigLens 4.7.0
+
+GigLens is a local-first dashboard for delivery drivers. Track pay, mileage, work time and estimated profit across platforms. The app runs in a browser or from the Home Screen.
+
+[Phone dashboard](docs/dashboard-mobile.png) · [Delivery history](docs/history-mobile.png) · [Desktop dashboard](docs/dashboard-desktop.png)
+
+![Dashboard showing earnings, a weekly chart and platform totals with sample deliveries](docs/dashboard-desktop.png)
+
+The previews use fictional deliveries. A new ledger starts empty.
+
+## What's new
+
+- **Today** shows gross earnings, estimated profit, progress toward your goal, deliveries, mileage and pay rates. Tap the goal ring to edit your target.
+- **Scan delivery** opens screenshot entry. **Add manually** opens the full form and works offline after installation.
+- **Last 7 days** switches between gross earnings and estimated profit. Tap a bar to open that date in Calendar. Select a recent delivery to edit it.
+- **History** searches merchant names, zones, notes, dates and tags. Add a platform filter to narrow the results. CSV exports still cover all saved deliveries.
+- **Daily hours** use tracked shifts with breaks removed. Without a shift, GigLens estimates work sessions from delivery times and durations. Today, Calendar, History and the daily CSV use the same method.
+
+## Updating and protecting your data
+
+Records stay in the browser or installed app where you entered them. In that same app, save drafts and use **History → Export & backup → Export Backup JSON** before upgrading. Keep the exported file somewhere private. Open GigLens online, close other GigLens windows and tap **Update app** when prompted. Clearing site data can erase your ledger.
+
+When importing, review the sections and record counts in the preview. **Merge new records** preserves existing IDs, settings and shifts. **Replace included sections** replaces only what the backup contains. A section containing an empty list will clear its records. A settings-only backup offers replacement because it contains no records to merge.
+
+See [deployment instructions](DEPLOYMENT.md) and the [changelog](CHANGELOG.md). Screenshot recognition loads its engine and language resources on demand and requires an internet connection.
+
+<details>
+<summary>Earlier releases, features and manual QA notes</summary>
+
+## 4.6.0 Safari reliability
+
 
 This release fixes the iPhone/iPad Safari audit findings. Deliveries, decisions, settings, shifts, OCR learning, and recovery snapshots commit together in one versioned local-storage envelope. Failed writes preserve the draft and the original ledger. Legacy keys are read without changing them; the first successful user save migrates them. Corrupt data opens in recovery mode, with raw export available in Settings.
 
@@ -18,8 +48,6 @@ Monthly analysis uses local saved data only. Work time prefers saved Start/Pause
 
 ## 4.4.0 Functional minimalist UI
 GigLens now uses a cohesive mobile-first interface based on the supplied reference: clear brand/shift header, data-first earnings hero, screenshot-first action, disclosure-based secondary content, and a compact functional navigation bar. The redesign preserves Calendar, OCR learning, screenshot timestamps, History, Analytics, backups, and Settings.
-
-Current release: `4.6.0`.
 
 ## 4.3.0 Calendar and screenshot timestamps
 
@@ -60,8 +88,6 @@ The in-app logo is now embedded directly in the page, eliminating the broken-ima
 # GigLens
 
 GigLens is a private, local-first command center for drivers who run several gig apps at once. Its fastest workflow is: take an offer or completed-delivery screenshot, scan it, review the detected app/merchant/pay/miles/time, and save it while the day is still moving. Saved deliveries then power earnings, estimated profit, mileage deduction, hourly pace, platform, zone, shift, and accept/decline analytics.
-
-Current release: `4.6.0`.
 
 Release verification: JavaScript syntax passed; the expanded executable browser-mock smoke suite passed; all `43/43` Python regressions passed; the supplied Uber/DoorDash screenshot accent calibration passed; desktop and 390×844 iPhone browser QA passed with no console errors; canonical icon validation and public-secret scanning passed.
 
@@ -121,12 +147,6 @@ GigLens 3.7.0 includes a presentation refresh aimed at a more modern, premium iP
 ## Product overview
 
 GigLens is a local-first Progressive Web App for gig delivery drivers. It tracks daily earnings, mileage, estimated profit, tax mileage deduction, platform performance, zone performance, shift pace, screenshot OCR-assisted entry, and accept/decline order decisions.
-
-## Current release
-
-Version: `4.6.0`. See `SAFARI_REPAIR_NOTES.md` for the current changes and verification limits.
-
-This release preserves the static PWA architecture. There is no backend, database server, framework, build step, or account system. The app runs from plain static files and stores user data locally in the browser.
 
 ## Included features
 
@@ -694,28 +714,19 @@ appDataVersion
 
 On startup, GigLens normalizes and re-saves the local state. This gives older saved data the new fields without requiring a backend migration. Corrupted JSON or impossible values are safely defaulted or discarded instead of crashing the app.
 
-## Local data keys
+</details>
 
-GigLens currently writes these localStorage keys:
+## Local storage
 
-- `giglens.deliveries.v1`
-- `giglens.decisions.v1`
-- `giglens.settings.v1`
-- `giglens.shift.v1`
-- `giglens.rollback.v1`
-- `giglens.lastBackup.v1`
-
-On the first v4 launch, matching legacy `driveledger.*` values are copied into these names only when no GigLens value exists. The legacy values are not deleted automatically.
+The `giglens.state.v2` key holds a revision and all active records, including settings, shift history, scan corrections and recovery snapshots. If that key is absent, GigLens reads the legacy `giglens.*.v1` and `driveledger.*` stores. The first successful save writes the combined state and leaves the legacy keys in place.
 
 ## Run locally
 
-Because this is a static PWA, no backend server is required. Open `index.html` directly for simple testing, or serve the folder with any static server:
+Serve the repository root, then open [localhost](http://localhost:8000/) in a modern browser. Saving relies on Web Locks in a secure context such as localhost or HTTPS.
 
 ```bash
 python -m http.server 8000
 ```
-
-Then open `http://localhost:8000`. Localhost is only used for optional local testing; runtime files do not depend on localhost-only paths.
 
 ## Deploy to GitHub Pages
 
@@ -738,18 +749,25 @@ See `DEPLOYMENT.md` for the full deployment, install, offline, and troubleshooti
 
 ## Tests
 
-The ZIP includes a no-dependency smoke test suite. It checks static package structure, manifest/icon paths, JavaScript syntax, UI wiring, local storage namespacing, startup behavior in a mocked browser, manual and zero-mile delivery saves, OCR parsing/failure/cleanup/race behavior, accept-calculator behavior, break-adjusted and multi-shift timing, shift history persistence, local schema migration, service-worker cached asset references, PWA manifest metadata, offline messaging, Clipboard API fallback behavior, command-center rendering safety, GitHub Pages deployment docs, and no localhost-only runtime path checks.
-
-```bash
-python -m unittest discover -s tests -v
-```
-
-Optional Node scripts:
+Run the static suite and the Node regression tests with Python 3 and a current Node.js installation.
 
 ```bash
 npm run syntax
+npm test
 npm run smoke
+npm run safari
 ```
+
+Browser tests also use OpenSSL and Playwright. Run these commands from the repository root on Linux.
+
+```bash
+npm ci
+npx playwright install --with-deps webkit chromium
+npm run browser
+GIGLENS_BROWSER=chromium npm run browser
+```
+
+The browser suite uses temporary profiles and a local HTTPS server. It checks seven viewport sizes, draft handling across windows, shift controls, editing, search, undo, backup import, offline reload and updates. It decodes a real PNG and controls scan timing with a simulated OCR worker. Check a representative screenshot on your own device before relying on automated extraction.
 
 ## Architecture notes
 

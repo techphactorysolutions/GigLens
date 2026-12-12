@@ -1,6 +1,6 @@
 # GigLens GitHub Pages Deployment
 
-GigLens 4.2.0 is a static, local-first PWA. It does not require a backend, database server, API key, password, environment variable, or build command.
+GigLens 4.7.0 is a static, local-first PWA. It does not require a backend, database server, API key, password, environment variable, or build command.
 
 ## Publish from an iPhone or iPad
 
@@ -33,13 +33,13 @@ All runtime paths are relative, so GigLens works from a GitHub Pages project sub
 
 ## Upgrade an existing GigLens deployment
 
-1. Replace the old repository files with all files from the new release.
-2. Keep `index.html`, `app.js`, `styles.css`, `manifest.json`, `service-worker.js`, and the icon files from the same release together.
-3. Wait for GitHub Pages to finish deploying the commit.
-4. Open the site in Safari and reload it once.
-5. Close and reopen the installed Home Screen app.
+1. Save any unfinished entries. From the app or browser containing the ledger, export a JSON backup under **History → Export & backup**.
+2. Publish the reviewed release on the configured Pages branch. Keep the same site origin and path, and publish `index.html`, `app.js`, `styles.css`, `manifest.json`, `service-worker.js`, `apple-touch-icon.png`, `favicon.png` and `icons/` together.
+3. Wait for the Pages deployment to complete. Open GigLens online from the same browser or installed app and close any other GigLens windows.
+4. When offered, tap **Update app**. Reopen the app and check for v4.7.0 in the footer. Verify your saved totals before entering new deliveries.
+5. Reload offline after the first successful installation. Manual tracking, history and exports should work. Reconnect for screenshot recognition.
 
-Updating hosted files does not intentionally erase local GigLens data. The records remain in that browser's site storage, but exporting a JSON backup before every upgrade is still recommended.
+The app continues to use `giglens.state.v2`. The 4.7.0 service worker uses a cache name ending in `v47-driver-dashboard`. Avoid clearing website data to troubleshoot an update because this can erase saved records.
 
 ## Install on an iPhone
 
@@ -93,16 +93,10 @@ GigLens data belongs to the exact site origin and browser profile. Private brows
 npm run syntax
 npm run smoke
 npm test
+npm run safari
 ```
 
 
-## 4.4.0 cache note
-After publishing the full release, reload once online so `giglens-v44-functional-minimalist-ui` replaces the older cached shell.
+## Rollback
 
-## 4.6.0 deployment and rollback
-
-Publish the entire repository tree, including `icons/`, together. Do not flatten the release. Run the syntax, test, and Safari regression commands before deployment. Open the deployed app online once so installation can finish, then test an offline reload. OCR remains network-dependent; manual entry, history, analytics, JSON backup and CSV export are the supported offline flows.
-
-Close old GigLens tabs before the first save in 4.6.0. The new `giglens.state.v2` envelope becomes authoritative; legacy GigLens/DriveLedger keys remain unchanged as recovery sources. Downgrading to 4.5 does not read new envelope saves. Export JSON from 4.6 before any downgrade and restore it through the older app's validated import flow if compatible. Do not clear website data to apply an update.
-
-See `SAFARI_REPAIR_NOTES.md` for exact verification evidence and outstanding physical-device checks.
+Keep the last known working commit available. Export the latest ledger from the installed version before reverting the deployment. Versions before 4.6 cannot read the combined local state. Use a JSON backup to transfer records if needed. Review the backup preview carefully and check the result before making additional edits.
