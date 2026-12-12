@@ -1,4 +1,4 @@
-const CACHE_VERSION = "v46-safari-reliability";
+const CACHE_VERSION = "v47-driver-dashboard";
 const CACHE_PREFIX = `giglens-${encodeURIComponent(self.registration.scope)}-`;
 const CACHE_NAME = `${CACHE_PREFIX}${CACHE_VERSION}`;
 const OFFLINE_FALLBACK = "./index.html";

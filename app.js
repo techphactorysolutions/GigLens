@@ -151,12 +151,15 @@
   let fullScanGeneration = 0;
   let quickAddOpener = null;
   let exportObjectURL = null;
-  let formDirty = false;
+  const dirtyFields = new Set();
+  let appliedOCR = false;
+  let manualDay = "";
   let waitingWorker = null;
   let activeScan = null;
   let scanQueue = Promise.resolve();
   let workerBarrier = Promise.resolve();
   let editedDeliveryVersion = null;
+  let weekMetric = "earnings";
   let historyDayLimit = HISTORY_PAGE_DAYS;
   let calendarCursor = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
   let selectedCalendarDay = todayKey();
@@ -482,7 +485,7 @@
       canonical = latest;
       restoreCanonicalModel();
       // Data views refresh without replacing editable form values.
-      renderHistory(); renderCalendar(); renderLive(); renderAnalytics(); renderDecisionLog(); renderPrivacyCenter(); updateChartWidths();
+      render();
     } catch { showStorageProblem("Saved data could not be refreshed. Your draft has been kept."); }
   }
 
@@ -784,7 +787,21 @@
 
   function normalizeDeliveries(value) {
     if (!Array.isArray(value)) return [];
-    return value.map((item) => normalizeDelivery(item)).filter(Boolean);
+    // Legacy rows may have missing or reused IDs. Give each row a stable target
+    // across the initial render and the lock-protected reread before the first save.
+    const reserved = new Set(value.map(item => String(item?.id || "")));
+    const seen = new Set();
+    return value.map((item, index) => {
+      const delivery = normalizeDelivery(item);
+      if (!delivery) return null;
+      if (!item.id || seen.has(delivery.id)) {
+        let key = `legacy-delivery-${index}`;
+        while (reserved.has(key)) key += "-";
+        delivery.id = key;
+      }
+      seen.add(delivery.id);
+      return delivery;
+    }).filter(Boolean);
   }
 
   function normalizeDelivery(item) {
@@ -792,9 +809,13 @@
     const earnings = round2(num(item.earnings));
     const miles = round1(num(item.miles));
     const createdRaw = item.createdAt || item.capturedAt || item.screenshotTimestamp || item.date || item.timestamp || new Date().toISOString();
-    const createdAt = new Date(createdRaw);
+    // A date-only legacy record means a local day, never UTC midnight.
+    const dayOnly = typeof createdRaw === "string" && /^\d{4}-\d{2}-\d{2}$/.test(createdRaw);
+    const createdAt = dayOnly ? dateFromDayKey(createdRaw) : new Date(createdRaw);
+    if (dayOnly && todayKey(createdAt) !== createdRaw) return null;
     const capturedRaw = item.capturedAt || item.screenshotTimestamp || createdRaw;
-    const capturedAt = validDateValue(capturedRaw) ? new Date(capturedRaw) : createdAt;
+    const capturedAt = dayOnly && capturedRaw === createdRaw
+      ? createdAt : validDateValue(capturedRaw) ? new Date(capturedRaw) : createdAt;
     const updatedAt = item.updatedAt && !Number.isNaN(new Date(item.updatedAt).getTime())
       ? new Date(item.updatedAt)
       : createdAt;
@@ -948,7 +969,7 @@
   }
 
   function normalizeDecisions(value) {
-    return Array.isArray(value) ? value.map(normalizeDecision).filter(Boolean).slice(-2000) : [];
+    return Array.isArray(value) ? value.map(normalizeDecision).filter(Boolean) : [];
   }
 
   function normalizeBreaks(value) {
@@ -978,7 +999,7 @@
         merged.push(current);
       }
     }
-    return merged.slice(-100);
+    return merged;
   }
 
   function normalizeShift(value) {
@@ -996,7 +1017,7 @@
       if (!openBreak) breaks = normalizeBreaks([...breaks, { startedAt: pausedAt, endedAt: null }]);
     }
     const shiftHistory = Array.isArray(raw.shiftHistory)
-      ? raw.shiftHistory.map((item) => normalizeShiftHistoryItem(item)).filter(Boolean).slice(-100)
+      ? raw.shiftHistory.map((item) => normalizeShiftHistoryItem(item)).filter(Boolean)
       : [];
     return {
       active,
@@ -1295,59 +1316,13 @@
 
   function historyActiveMillisecondsForDay(item, dayStart, dayEnd) {
     if (!item?.startedAt || !item?.endedAt) return 0;
-    const startsAndEndsToday = todayKey(new Date(item.startedAt)) === todayKey(dayStart)
-      && todayKey(new Date(item.endedAt)) === todayKey(dayStart);
+    const startsAndEndsToday = new Date(item.startedAt) >= dayStart && new Date(item.endedAt) <= dayEnd;
     if (startsAndEndsToday && num(item.activeHours) > 0) return num(item.activeHours) * 36e5;
     return activeShiftMilliseconds(item.startedAt, item.endedAt, item.breaks || [], dayStart, dayEnd);
   }
 
   function getWorkWindow(todays) {
-    const now = new Date();
-    const { start: dayStart, end: nextDay } = localDayBounds(now);
-    const dayEnd = now < nextDay ? now : nextDay;
-    const history = Array.isArray(shift.shiftHistory) ? shift.shiftHistory : [];
-    let activeMilliseconds = history.reduce(
-      (total, item) => total + historyActiveMillisecondsForDay(item, dayStart, dayEnd),
-      0
-    );
-
-    if (shift.active && shift.startedAt) {
-      activeMilliseconds += activeShiftMilliseconds(
-        shift.startedAt,
-        now,
-        shift.breaks || [],
-        dayStart,
-        dayEnd
-      );
-    } else if (shift.startedAt && shift.endedAt) {
-      const alreadyInHistory = history.some((item) => item.startedAt === shift.startedAt && item.endedAt === shift.endedAt);
-      if (!alreadyInHistory) {
-        activeMilliseconds += activeShiftMilliseconds(
-          shift.startedAt,
-          shift.endedAt,
-          shift.breaks || [],
-          dayStart,
-          dayEnd
-        );
-      }
-    }
-
-    if (activeMilliseconds > 0) {
-      return { start: dayStart, end: dayEnd, activeMilliseconds, breakMilliseconds: 0 };
-    }
-
-    const screenshotWork = estimateScreenshotWork(todays);
-    if (screenshotWork.milliseconds > 0) {
-      return {
-        start: screenshotWork.start,
-        end: screenshotWork.end,
-        activeMilliseconds: screenshotWork.milliseconds,
-        breakMilliseconds: 0
-      };
-    }
-    const trackedMinutes = todays.reduce((total, delivery) => total + Math.max(0, num(delivery.minutes)), 0);
-    if (trackedMinutes > 0) return null;
-    return null;
+    return { activeMilliseconds: workSummaryForDay(todayKey(), todays).milliseconds };
   }
 
   const ProfitEngine = {
@@ -1588,6 +1563,147 @@
     });
   }
 
+  // Use local calendar dates, including on weeks with a clock change.
+  function recentWeek(now = new Date()) {
+    const days = new Map();
+    for (let i = 6; i >= 0; i--) {
+      const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i, 12);
+      const key = todayKey(date);
+      days.set(key, { key, date, rows: [] });
+    }
+    for (const d of deliveries) {
+      if (!d.deleted) days.get(d.date)?.rows.push(d);
+    }
+    return [...days.values()].map(day => ({
+      ...day, ...ProfitEngine.summarizeRows(day.rows, { config: settings, activeShift: false })
+    }));
+  }
+
+  function renderWeek() {
+    const week = recentWeek();
+    const profit = weekMetric === "profit";
+    const label = profit ? "estimated profit" : "gross";
+    const values = week.map(day => day[weekMetric]);
+    const total = round2(values.reduce((sum, value) => sum + value, 0));
+    const max = Math.max(0, ...values);
+    const min = Math.min(0, ...values);
+    const range = max - min || 1;
+    const zero = -min / range * 100;
+    const activeDays = week.filter(d => d.orders).length;
+    $("weekTotal").textContent = money.format(total);
+    $("weekTotal").setAttribute("aria-label", `${money.format(total)} ${label} over the last seven days`);
+    $("weekCaption").textContent = activeDays
+      ? `${profit ? "Est. profit" : "Gross"} · ${activeDays} ${activeDays === 1 ? "day" : "days"} with orders`
+      : "No deliveries this week";
+    $("weekGrossBtn").setAttribute("aria-pressed", String(!profit));
+    $("weekProfitBtn").setAttribute("aria-pressed", String(profit));
+    const chart = $("weekChart");
+    chart.style.setProperty?.("--baseline", `${zero}%`);
+    chart.innerHTML = week.map(({ date, key }, index) => {
+      const value = values[index];
+      const title = `${date.toLocaleDateString([], { weekday: "long", month: "short", day: "numeric" })} · ${money.format(value)} ${label}`;
+      const weekday = index === 6 ? "Today" : date.toLocaleDateString("en-US", { weekday: "short" });
+      return `<button type="button" class="week-day${index === 6 ? " current" : ""}${value < 0 ? " loss" : ""}"
+          data-week-day="${key}" title="${escapeHTML(title)}" aria-label="${escapeHTML(title)}. Open in Calendar">
+        <span class="bar-track"><span class="week-bar"></span></span>
+        <span>${weekday}</span></button>`;
+    }).join("");
+    chart.querySelectorAll?.(".week-bar").forEach((bar, index) => {
+      const value = values[index];
+      bar.style.bottom = `${value < 0 ? (value - min) / range * 100 : zero}%`;
+      bar.style.height = `${Math.abs(value) / range * 100}%`;
+    });
+    const groups = aggregateGroups(week.flatMap(day => day.rows), "company").sort((a, b) => b.earnings - a.earnings);
+    const gross = groups.reduce((sum, group) => sum + group.earnings, 0);
+    $("platformMix").innerHTML = groups.length
+      ? groups.map(group => `<div class="mix-item ${platformClassName(group.name)}">
+          <div><strong>${escapeHTML(group.name)}</strong><span>${group.count} ${group.count === 1 ? "order" : "orders"}</span>
+          <b>${money.format(group.earnings)}</b></div>
+          <div class="mix-track"><span data-bar-width="${group.earnings / gross * 100}"></span></div>
+        </div>`).join("")
+      : '<p class="empty-note">Your weekly earnings will appear here as you log deliveries.</p>';
+    updateChartWidths();
+  }
+
+  function renderDashboard(summary, goal, pct, remaining) {
+    $("dashboardDate").textContent = new Date().toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" });
+    const amount = money.format(summary.earnings);
+    els.todayEarned.textContent = amount;
+    els.todayEarned.dataset.size = amount.length > 9 ? "long" : amount.length > 7 ? "medium" : "normal";
+    els.profitLine.textContent = money.format(summary.profit);
+    els.profitLine.dataset.loss = String(summary.profit < 0);
+    const progress = Math.max(0, Math.min(100, pct));
+    const displayed = remaining > 0 ? Math.min(99, Math.round(progress)) : 100;
+    els.goalPercent.textContent = `${displayed}%`;
+    els.goalBar.setAttribute("stroke-dashoffset", String(100 - progress));
+    els.goalBar.setAttribute("visibility", progress ? "visible" : "hidden");
+    els.goalText.textContent = money.format(goal).replace(/\.00$/, "");
+    els.goalRemaining.textContent = remaining > 0 ? `${money.format(remaining)} left`
+      : summary.earnings > goal ? `${money.format(summary.earnings - goal)} over goal` : "Goal reached";
+    $("editGoalBtn").setAttribute("aria-label", `${displayed}% of ${money.format(goal)}. Edit daily goal`);
+    $("statCount").textContent = String(summary.orders);
+    $("statMiles").textContent = summary.miles.toFixed(1);
+    $("statRate").textContent = summary.miles ? money.format(summary.avgMile) : "—";
+    $("statHourly").textContent = summary.hours ? money.format(summary.avgHour) : "—";
+    $("shiftStrip").hidden = !shift.active && !(shift.endedAt && isToday(shift.endedAt));
+    els.shiftStatus.textContent = shiftStatusText(summary.hours);
+
+    const recent = activeDeliveries().slice(0, 3);
+    $("recentList").innerHTML = recent.length ? recent.map(d => {
+      const time = new Date(d.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      const when = d.date === todayKey() ? time : dateLabel(d.date);
+      const merchant = d.merchant || d.company;
+      const initials = { DoorDash: "DD", Instacart: "IC", "Uber Eats": "UE", Grubhub: "GH", "Amazon Flex": "AF" }[d.company] || d.company[0];
+      return `<button type="button" class="recent-row ${platformClassName(d.company)}" data-edit="${escapeHTML(d.id)}"
+          aria-label="Edit ${escapeHTML(merchant)}, ${escapeHTML(d.company)}, ${money.format(d.earnings)}, ${escapeHTML(when)}">
+        <span aria-hidden="true" class="platform-mark">${initials}</span>
+        <span class="recent-main"><strong>${escapeHTML(merchant)}</strong>
+          <small>${d.merchant ? escapeHTML(d.company) + " · " : ""}${escapeHTML(when)}</small></span>
+        <span class="recent-value"><strong>${money.format(d.earnings)}</strong><small>${d.miles.toFixed(1)} mi</small></span>
+        <span aria-hidden="true" class="chevron">›</span></button>`;
+    }).join("") : '<p class="empty-note">Scan a screenshot or add a delivery manually to start your log.</p>';
+    renderWeek();
+  }
+
+  function openExports() {
+    showTab("history");
+    $("exportDrawer").open = true;
+    $("exportCenter").scrollIntoView?.({ block: "start" });
+    $("exportDrawer").querySelector?.("summary")?.focus({ preventScroll: true });
+  }
+
+  function bindDashboard() {
+    $("editGoalBtn").addEventListener("click", () => {
+      showTab("settings");
+      els.goalInput.focus();
+      els.goalInput.select?.();
+    });
+    $("weekGrossBtn").addEventListener("click", () => { weekMetric = "earnings"; renderWeek(); });
+    $("weekProfitBtn").addEventListener("click", () => { weekMetric = "profit"; renderWeek(); });
+    $("weekChart").addEventListener("click", event => {
+      const day = event.target.closest("[data-week-day]");
+      if (!day) return;
+      selectCalendarDay(day.dataset.weekDay);
+      showTab("calendar");
+    });
+    $("recentList").addEventListener("click", event => {
+      const row = event.target.closest("[data-edit]");
+      if (row) editDelivery(row.dataset.edit);
+    });
+    $("historyCompany").innerHTML = '<option value="">All platforms</option>' +
+      [...allowedCompanies].map(company => `<option>${escapeHTML(company)}</option>`).join("");
+    const filter = () => { historyDayLimit = HISTORY_PAGE_DAYS; renderHistory(); };
+    $("historySearch").addEventListener("input", filter);
+    $("historyCompany").addEventListener("change", filter);
+    $("clearFiltersBtn").addEventListener("click", () => {
+      $("historySearch").value = "";
+      $("historyCompany").value = "";
+      filter();
+      $("historySearch").focus();
+    });
+    $("showExportsBtn").addEventListener("click", openExports);
+  }
+
   function render() {
     const todays = todayDeliveries();
     const c = calculate(todays);
@@ -1596,13 +1712,7 @@
     const remaining = Math.max(goal - c.earnings, 0);
     const score = driverScore(c);
 
-    els.todayEarned.textContent = money.format(c.earnings);
-    els.profitLine.textContent = `Estimated profit ${money.format(c.profit)}`;
-    els.goalPercent.textContent = `${Math.round(Math.min(pct, 100))}%`;
-    els.goalBar.style.width = `${Math.min(pct, 100)}%`;
-    els.goalText.textContent = money.format(goal);
-    els.shiftStatus.textContent = shiftStatusText(c.hours);
-    els.goalRemaining.textContent = buildGoalInsight(c, goal, remaining);
+    renderDashboard(c, goal, pct, remaining);
 
     const bestCompany = bestGroup(todays, "company");
     const worstCompany = worstGroup(todays, "company");
@@ -1645,9 +1755,10 @@
     const worstZone = worstGroup(todays, "zone");
     renderCommandMetrics(todays, c, goal, remaining, score, bestCompany, bestZone, worstCompany, worstZone);
     els.shiftStatus.textContent = shiftStatusText(c.hours);
-    els.goalRemaining.textContent = buildGoalInsight(c, goal, remaining);
+    $("statHourly").textContent = c.hours ? money.format(c.avgHour) : "—";
     const calendarScreen = $("tab-calendar");
     if (calendarScreen?.classList.contains("active")) renderCalendar();
+    if (shift.active && $("tab-history")?.classList.contains("active") && !els.historyList.contains?.(document.activeElement)) renderHistory();
   }
 
   function renderCommandMetrics(todays, c, goal, remaining, score, bestCompany, bestZone, worstCompany = null, worstZone = null) {
@@ -1761,17 +1872,6 @@
     else if (pct >= 100 || score >= 75) setStatusClass(els.todayHero, "good");
     else if (score >= 50) setStatusClass(els.todayHero, "warning");
     else setStatusClass(els.todayHero, "danger");
-  }
-
-  function buildGoalInsight(c, goal, remaining) {
-    if (!goal) return "Set a daily goal in Settings.";
-    if (!c.orders) return "Add your first delivery to start tracking pay, miles, profit, and pace.";
-    if (remaining <= 0) return `Goal hit. You're ${money.format(c.earnings - goal)} over target.`;
-    if (c.avgHour > 0) {
-      const eta = goalETA(c, goal, remaining);
-      return `${money.format(remaining)} left. At this pace, you hit goal around ${eta.label}.`;
-    }
-    return `${money.format(remaining)} left to hit today's goal.`;
   }
 
   function shiftStatusText(hours) {
@@ -2143,11 +2243,11 @@
   }
 
   function deliveriesWithinDays(rows, days) {
-    const cutoff = Date.now() - Math.max(1, days) * 86400000;
-    return rows.filter((d) => {
-      const time = new Date(d.createdAt).getTime();
-      return Number.isFinite(time) && time >= cutoff;
-    });
+    const now = new Date();
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1 - Math.max(1, days));
+    const cutoff = todayKey(start);
+    const through = todayKey(now);
+    return rows.filter(d => d.date >= cutoff && d.date <= through);
   }
 
   function rankedHourGroups(rows) {
@@ -2324,7 +2424,7 @@
       buckets.get(dateKeyValue).push(d);
     }
     return [...buckets.entries()].map(([dateKeyValue, rows]) => {
-      const summary = ProfitEngine.summarizeRows(rows, { config: settings, activeShift: false });
+      const summary = calculateForDay(rows, workSummaryForDay(dateKeyValue, rows));
       const date = dateFromKey(dateKeyValue);
       const dayIndex = Number.isNaN(date.getTime()) ? 0 : date.getDay();
       return {
@@ -2473,6 +2573,7 @@
     if (!model.canSuggest) return toast("Save more past driving days before applying a smart goal.");
     settings = normalizeSettings({ ...settings, dailyGoal: model.suggestedGoal });
     if (!writeJSON(SETTINGS_KEY, settings)) return;
+    dirtyFields.delete("goalInput");
     render();
     toast(`Daily goal updated to ${money.format(model.suggestedGoal)}.`);
   }
@@ -2560,9 +2661,9 @@
     return hours ? `${hours}h ${String(remainder).padStart(2, "0")}m` : `${remainder}m`;
   }
 
-  function calendarCellHTML(date, currentMonth) {
+  function calendarCellHTML(date, currentMonth, byDay) {
     const key = todayKey(date);
-    const rows = deliveriesForDay(key);
+    const rows = byDay.get(key) || [];
     const summary = calculateForDay(rows);
     const work = workSummaryForDay(key, rows);
     const classes = ["calendar-day"];
@@ -2570,7 +2671,7 @@
     if (key === todayKey()) classes.push("today");
     if (key === selectedCalendarDay) classes.push("selected");
     return `
-      <button class="${classes.join(" ")}" data-calendar-day="${escapeHTML(key)}" type="button" role="gridcell" aria-label="${escapeHTML(date.toLocaleDateString([], { month: "long", day: "numeric", year: "numeric" }))}">
+      <button class="${classes.join(" ")}" data-calendar-day="${escapeHTML(key)}" type="button" aria-pressed="${key === selectedCalendarDay}" aria-label="${escapeHTML(date.toLocaleDateString([], { month: "long", day: "numeric", year: "numeric" }))} · ${money.format(summary.earnings)} · ${rows.length} deliveries">
         <span class="calendar-day-number">${date.getDate()}</span>
         ${rows.length ? `<span class="calendar-day-indicator" aria-hidden="true"></span>` : ""}
         ${rows.length ? `<span class="calendar-day-earnings">${money.format(summary.earnings)}</span>` : ""}
@@ -2602,11 +2703,11 @@
     });
   }
 
-  function monthWorkSummary(cursor) {
+  function monthWorkSummary(cursor, byDay) {
     let milliseconds = 0;
     let activeDays = 0;
     for (const key of monthDayKeys(cursor)) {
-      const rows = deliveriesForDay(key);
+      const rows = byDay.get(key) || [];
       const work = workSummaryForDay(key, rows);
       if (rows.length || work.milliseconds > 0) activeDays += 1;
       milliseconds += Math.max(0, Number(work.milliseconds || 0));
@@ -2645,11 +2746,11 @@
     }).join("");
   }
 
-  function renderCalendarMonthAnalytics() {
+  function renderCalendarMonthAnalytics(byDay) {
     if (!els.calendarMonthKpis) return;
     const rows = deliveriesForMonth(calendarCursor);
     const summary = ProfitEngine.summarizeRows(rows, { config: settings, activeShift: false });
-    const work = monthWorkSummary(calendarCursor);
+    const work = monthWorkSummary(calendarCursor, byDay);
     const workHours = work.milliseconds / 3600000;
     const grossPerHour = workHours > 0 ? summary.earnings / workHours : 0;
     const profitPerHour = workHours > 0 ? summary.profit / workHours : 0;
@@ -2764,23 +2865,29 @@
     const gridStart = new Date(first);
     gridStart.setDate(1 - first.getDay());
     els.calendarMonthLabel.textContent = first.toLocaleDateString([], { month: "long", year: "numeric" });
+    const byDay = new Map();
+    for (const d of deliveries) {
+      if (d.deleted) continue;
+      if (!byDay.has(d.date)) byDay.set(d.date, []);
+      byDay.get(d.date).push(d);
+    }
     const cells = [];
     for (let index = 0; index < 42; index += 1) {
       const date = new Date(gridStart);
       date.setDate(gridStart.getDate() + index);
-      cells.push(calendarCellHTML(date, month));
+      cells.push(calendarCellHTML(date, month, byDay));
     }
     els.calendarGrid.innerHTML = cells.join("");
     renderSelectedCalendarDay();
-    renderCalendarMonthAnalytics();
+    renderCalendarMonthAnalytics(byDay);
     updateChartWidths();
   }
 
   function renderSelectedCalendarDay() {
     if (!els.calendarDayList) return;
     const rows = deliveriesForDay(selectedCalendarDay);
-    const summary = calculateForDay(rows);
     const work = workSummaryForDay(selectedCalendarDay, rows);
+    const summary = calculateForDay(rows, work);
     const selectedDate = dateFromDayKey(selectedCalendarDay);
     els.calendarSelectedLabel.textContent = selectedDate.toLocaleDateString([], { weekday: "long", month: "long", day: "numeric", year: "numeric" });
     if (!rows.length) {
@@ -2794,6 +2901,8 @@
         <span><strong>${money.format(summary.earnings)}</strong><small>earnings</small></span>
         <span><strong>${money.format(summary.profit)}</strong><small>estimated profit</small></span>
         <span><strong>${summary.miles.toFixed(1)} mi</strong><small>business miles</small></span>
+        <span><strong>${summary.hours ? money.format(summary.avgHour) : "—"}</strong><small>gross/hour</small></span>
+        <span><strong>${summary.hours ? money.format(summary.profitHour) : "—"}</strong><small>profit/hour</small></span>
         <span><strong>${compactDuration(work.milliseconds)}</strong><small>${work.source === "shift" ? "shift time" : "screenshot estimate"}</small></span>`;
       els.calendarDayList.className = "history-list";
       els.calendarDayList.innerHTML = rows.slice().reverse().map((row) => renderHistoryItem(row)).join("");
@@ -2817,8 +2926,11 @@
   }
 
   function moveCalendarMonth(offset) {
+    const day = dateFromDayKey(selectedCalendarDay).getDate();
     calendarCursor = new Date(calendarCursor.getFullYear(), calendarCursor.getMonth() + offset, 1);
-    renderCalendar();
+    const last = new Date(calendarCursor.getFullYear(), calendarCursor.getMonth() + 1, 0);
+    last.setDate(Math.min(day, last.getDate()));
+    selectCalendarDay(todayKey(last));
   }
 
   function showSavedDeliveryDay(delivery) {
@@ -2835,25 +2947,39 @@
   }
 
   function addDeliveryToCalendarDay() {
-    const selected = dateFromDayKey(selectedCalendarDay);
-    const now = new Date();
-    els.editDeliveryId.value = "";
-    editedDeliveryVersion = null;
-    els.companyInput.value = settings.defaultCompany || "DoorDash";
-    els.zoneInput.value = settings.defaultZone || "";
-    els.deliveryDateInput.value = localDateInputValue(selected);
-    els.deliveryTimeInput.value = selectedCalendarDay === todayKey() ? localTimeInputValue(now) : "12:00";
-    els.earningsInput.value = "";
-    els.milesInput.value = "";
-    els.minutesInput.value = "";
-    if (els.merchantInput) els.merchantInput.value = "";
-    els.notesInput.value = "";
+    if (hasDeliveryDraft() && !confirm("Discard the open delivery draft to add a different delivery?")) return;
+    clearForm(false);
+    manualDay = selectedCalendarDay;
+    els.deliveryDateInput.value = manualDay;
+    els.deliveryTimeInput.value = manualDay === todayKey() ? localTimeInputValue() : "12:00";
     showTab("add");
     renderDeliveryPreview();
   }
 
+  function searchText(value) {
+    return String(value || "").normalize("NFKD").replace(/\p{M}/gu, "")
+      .toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  }
+
   function renderHistory() {
-    const activeDeliveries = deliveries.filter((item) => !item.deleted);
+    const terms = searchText($("historySearch").value).split(" ").filter(Boolean);
+    const company = $("historyCompany").value;
+    const filtered = Boolean(company || terms.length);
+    const activeDeliveries = deliveries.filter(d => {
+      if (d.deleted || (company && d.company !== company)) return false;
+      if (!terms.length) return true;
+      const text = searchText([d.merchant, d.zone, d.notes, d.company, d.date, ...d.tags].join(" "));
+      return terms.every(term => text.includes(term));
+    });
+    const count = activeDeliveries.length;
+    const total = round2(activeDeliveries.reduce((sum, d) => sum + d.earnings, 0));
+    $("clearFiltersBtn").hidden = !filtered;
+    $("historyResult").textContent = `${count} ${count === 1 ? "delivery" : "deliveries"} · ${money.format(total)} gross`;
+    if (!count && filtered) {
+      els.historyList.className = "history-list empty";
+      els.historyList.textContent = "No matches. Try a different search or clear the filters.";
+      return;
+    }
     if (!activeDeliveries.length) {
       els.historyList.className = "history-list empty";
       els.historyList.innerHTML = `No deliveries yet. Use Quick Add or manual entry to start tracking pay, miles, profit, and tax records.<br><button class="primary-btn compact empty-action" data-open-add="manual" type="button" aria-label="Add your first delivery manually">Add your first delivery</button>`;
@@ -2872,12 +2998,13 @@
     const loadMore = remainingDays
       ? `<div class="history-load-more"><button class="secondary-btn full" data-history-more type="button">Show older history (${remainingDays} ${remainingDays === 1 ? "day" : "days"} remaining)</button></div>`
       : "";
-    els.historyList.innerHTML = visibleEntries.map(([dateKey, rows]) => renderHistoryDay(dateKey, rows)).join("") + loadMore;
+    els.historyList.innerHTML = visibleEntries.map(([dateKey, rows]) => renderHistoryDay(dateKey, rows, filtered)).join("") + loadMore;
   }
 
-  function renderHistoryDay(dateKey, rows) {
-    const c = calculateForDay(rows);
-    const work = workSummaryForDay(dateKey, rows);
+  function renderHistoryDay(dateKey, rows, filtered) {
+    // A filtered subset cannot represent the time or pace of the full shift.
+    const work = filtered ? null : workSummaryForDay(dateKey, rows);
+    const c = calculateForDay(rows, work);
     const title = dateLabel(dateKey);
     return `
       <section class="history-day" data-history-day="${escapeHTML(dateKey)}">
@@ -2892,17 +3019,22 @@
           </div>
         </div>
         <div class="day-metrics" aria-label="${escapeHTML(title)} day metrics">
-          <span><strong>${money.format(c.avgMile)}</strong><small>avg $/mile</small></span>
-          <span><strong>${c.avgHour ? `${money.format(c.avgHour)}/hr` : "—"}</strong><small>gross/hour</small></span>
-          <span><strong>${compactDuration(work.milliseconds)}</strong><small>${work.source === "shift" ? "shift time" : "screenshot time"}</small></span>
+          <span><strong>${c.miles ? money.format(c.avgMile) : "—"}</strong><small>avg $/mile</small></span>
+          ${filtered ? `<span><strong>${money.format(c.avgOrder)}</strong><small>avg delivery</small></span>
+          <span><strong>${money.format(c.expenses)}</strong><small>vehicle cost</small></span>`
+          : `<span><strong>${c.avgHour ? money.format(c.avgHour) : "—"}</strong><small>gross/hour</small></span>
+          <span><strong>${compactDuration(work.milliseconds)}</strong><small>${work.source === "shift" ? "shift time" : "est. time"}</small></span>`}
         </div>
         ${rows.map((d) => renderHistoryItem(d)).join("")}
       </section>
     `;
   }
 
-  function calculateForDay(rows) {
-    return ProfitEngine.summarizeRows(rows, { config: settings, activeShift: false });
+  function calculateForDay(rows, work = null) {
+    return ProfitEngine.summarizeRows(rows, {
+      config: settings, activeShift: false,
+      workWindow: work ? { activeMilliseconds: work.milliseconds } : null
+    });
   }
 
   function merchantTypeLabel(value) {
@@ -2926,18 +3058,23 @@
     const perMile = grossDollarPerMile(earnings, miles);
     const profit = estimatedDeliveryProfit(d);
     const date = new Date(d.createdAt).toLocaleString([], { hour: "numeric", minute: "2-digit" });
-    const zoneLabel = d.zone || "Unassigned";
+    const timing = d.source === d.timestampSource ? "" : ` · ${timestampSourceLabel(d.timestampSource)}`;
     return `
       <article class="history-item platform-card ${platformClassName(d.company)}" data-delivery-id="${escapeHTML(d.id)}">
-        <div class="history-top"><span class="platform-pill">${escapeHTML(d.company)}</span><strong>${money.format(earnings)}</strong></div>
+        <div class="history-top">
+          <div>
+            <strong class="merchant-meta" title="${merchantTypeLabel(d.merchantType)}">${escapeHTML(d.merchant || d.company)}</strong>
+            <div class="history-meta">${d.merchant ? `${escapeHTML(d.company)} · ` : ""}${date}${d.zone ? ` · ${escapeHTML(d.zone)}` : ""}</div>
+          </div>
+          <strong>${money.format(earnings)}</strong>
+        </div>
         <div class="history-detail-grid" aria-label="Delivery details">
           <span><strong>${miles.toFixed(1)}</strong><small>miles</small></span>
-          <span><strong>${minutes ? `${minutes}m` : "—"}</strong><small>minutes</small></span>
-          <span><strong>${money.format(perMile)}</strong><small>$/mile</small></span>
+          <span><strong>${minutes ? `${minutes}m` : "—"}</strong><small>duration</small></span>
+          <span><strong>${miles ? money.format(perMile) : "—"}</strong><small>$/mile</small></span>
           <span><strong>${money.format(profit)}</strong><small>profit</small></span>
         </div>
-        <div class="history-meta">${date} · Zone: ${escapeHTML(zoneLabel)} · <span class="source-pill">${escapeHTML(sourceLabel(d.source))}</span><span class="timestamp-source-pill">${escapeHTML(timestampSourceLabel(d.timestampSource))}</span></div>
-        ${d.merchant ? `<div class="history-meta merchant-meta">${merchantTypeLabel(d.merchantType)}: ${escapeHTML(d.merchant)}</div>` : ""}
+        <div class="history-meta">${escapeHTML(sourceLabel(d.source))}${escapeHTML(timing)}</div>
         ${d.notes ? `<div class="history-meta">${escapeHTML(d.notes)}</div>` : ""}
         <div class="history-actions" aria-label="Delivery actions">
           <button class="mini-btn" data-edit="${escapeHTML(d.id)}" type="button">Edit</button>
@@ -3007,6 +3144,7 @@
     settings = normalizeSettings({ ...settings, customZones: [...zones, zone], defaultZone: settings.defaultZone || zone });
     if (!writeJSON(SETTINGS_KEY, settings)) return;
     els.customZoneInput.value = "";
+    dirtyFields.delete("customZoneInput");
     render();
     toast(`Added ${zone} to custom zones.`);
   }
@@ -3169,9 +3307,9 @@
       [els.defaultZoneInput, settings.defaultZone]
     ];
     for (const [input, value] of pairs) {
-      if (document.activeElement !== input) input.value = value ?? "";
+      if (!dirtyFields.has(input.id)) input.value = value ?? "";
     }
-    if (els.taxRateModeInput && document.activeElement !== els.taxRateModeInput) {
+    if (els.taxRateModeInput && !dirtyFields.has("taxRateModeInput")) {
       els.taxRateModeInput.value = settings.mileageDeductionMode;
     }
     renderTaxRateMode();
@@ -3248,6 +3386,8 @@
     const running = Boolean(shift.active && shift.startedAt);
     const label = running ? "End Day" : "Start Day";
     els.shiftBtn.textContent = label;
+    els.shiftBtn.dataset.running = String(running);
+    els.shiftBtn.setAttribute("aria-label", running ? "End driving shift" : "Start driving shift");
     if (els.heroShiftBtn) els.heroShiftBtn.textContent = label;
     if (els.pauseShiftBtn) {
       els.pauseShiftBtn.disabled = !running;
@@ -3258,15 +3398,13 @@
 
   function renderDeliveryPreview() {
     if (!els.deliveryPreview) return;
-    const earnings = num(els.earningsInput.value);
-    const milesRaw = String(els.milesInput.value || "").trim();
-    const miles = num(els.milesInput.value);
-    const minutes = num(els.minutesInput.value);
-    if (!earnings || milesRaw === "" || miles < 0) {
+    const numbers = deliveryNumbers(els.earningsInput, els.milesInput, els.minutesInput);
+    if (!numbers) {
       els.deliveryPreview.textContent = "Enter earnings and miles to preview profit.";
       els.deliveryPreview.className = "delivery-preview";
       return;
     }
+    const { earnings, miles, minutes } = numbers;
     const profit = estimatedDeliveryProfit({ earnings, miles });
     const perMile = grossDollarPerMile(earnings, miles);
     const profitMile = estimatedProfitPerMile(profit, miles);
@@ -3281,9 +3419,7 @@
   }
 
   function renderDecision({ announce = false } = {}) {
-    const pay = num(els.offerPayInput.value);
-    const miles = num(els.offerMilesInput.value);
-    const minutes = num(els.offerMinutesInput.value);
+    const { pay, miles, minutes } = readOffer();
     const decision = evaluateOffer(pay, miles, minutes);
     els.decisionResult.className = `decision-card ${decision.kind}`;
     els.decisionResult.innerHTML = `
@@ -3312,7 +3448,9 @@
       return {
         kind: "neutral",
         title: "Enter a valid offer",
-        detail: `Fix input: ${validation.join(", ")}.`,
+        detail: !pay && !miles && !minutes
+          ? "Enter pay, distance and minutes to compare this offer with your targets."
+          : `Check your offer. ${validation.join(", ")}.`,
         metrics: ["No decision yet"],
         thresholds: []
       };
@@ -3469,6 +3607,7 @@
   }
 
   function clearOfferCalculator({ keepCompany = true } = {}) {
+    clearDraftFields("tab-decide");
     els.offerPayInput.value = "";
     els.offerMilesInput.value = "";
     els.offerMinutesInput.value = "";
@@ -3506,15 +3645,30 @@
       return;
     }
     document.querySelectorAll(".tab-screen").forEach((el) => el.classList.remove("active"));
-    document.querySelectorAll(".tab-btn").forEach((el) => el.classList.remove("active"));
+    document.querySelectorAll(".tab-btn").forEach((el) => {
+      el.classList.remove("active");
+      el.removeAttribute("aria-current");
+    });
+    button.setAttribute("aria-current", "page");
     screen.classList.add("active");
+    if (shift.active && tab === "history") renderHistory();
+    if (shift.active && tab === "calendar") renderCalendar();
     button.classList.add("active");
     window.scrollTo?.(0, 0);
   }
 
+  function clearDraftFields(container) {
+    $(container)?.querySelectorAll?.("input, select, textarea").forEach(field => dirtyFields.delete(field.id));
+  }
+
+  function hasDeliveryDraft() {
+    return Boolean(els.editDeliveryId.value || lastOCRParsed || activeScan?.kind === "full" ||
+      [...($("deliveryForm")?.querySelectorAll?.("input, select, textarea") || [])].some(field => dirtyFields.has(field.id)));
+  }
+
   function openAdd(mode = "manual") {
     showTab("add");
-    if (!els.editDeliveryId.value) {
+    if (!hasDeliveryDraft() && !manualDay) {
       els.companyInput.value = settings.defaultCompany || "DoorDash";
       els.zoneInput.value = settings.defaultZone || "";
       const now = new Date();
@@ -3546,6 +3700,7 @@
   }
 
   function setQuickAddDefaults(clearValues = true) {
+    if (clearValues) clearDraftFields("quickAddForm");
     if (!els.quickAddForm) return;
     els.quickCompanyInput.value = quickDefaultCompany();
     els.quickZoneInput.value = quickDefaultZone();
@@ -3586,6 +3741,7 @@
   }
 
   function closeQuickAdd() {
+    clearDraftFields("quickAddForm");
     cancelScan("quick");
     clearQuickScan(true);
     els.quickAddSheet.classList.add("hidden");
@@ -3597,15 +3753,13 @@
 
   function renderQuickAddPreview() {
     if (!els.quickDeliveryPreview) return;
-    const earnings = num(els.quickEarningsInput.value);
-    const milesRaw = String(els.quickMilesInput.value || "").trim();
-    const miles = num(milesRaw);
-    const minutes = num(els.quickMinutesInput.value);
-    if (!earnings || milesRaw === "") {
+    const numbers = deliveryNumbers(els.quickEarningsInput, els.quickMilesInput, els.quickMinutesInput);
+    if (!numbers) {
       els.quickDeliveryPreview.textContent = "Enter earnings and miles to preview profit.";
       els.quickDeliveryPreview.className = "delivery-preview";
       return;
     }
+    const { earnings, miles, minutes } = numbers;
     const profit = estimatedDeliveryProfit({ earnings, miles });
     const hourly = grossHourlyRate(earnings, minutes);
     const perMile = grossDollarPerMile(earnings, miles);
@@ -3624,20 +3778,65 @@
     els.quickDeliveryPreview.textContent = `${merchantPrefix}${money.format(profit)} estimated profit · ${money.format(perMile)}/mi gross · ${money.format(profitMile)}/mi profit${minutes ? ` · ${money.format(hourly)}/hr` : ""}${timestampSuffix}${sourceSuffix}`;
   }
 
-  function readQuickNumber(input, label, { required = false, allowZero = true } = {}) {
-    const raw = String(input.value || "").trim();
-    if (required && raw === "") {
-      toast(`Enter ${label}.`);
+  // OCR parsing tolerates noisy text. User-entered numbers must match the whole field.
+  function fieldNumber(input, { currency = false, decimals = 2, optional = false, max = Infinity } = {}) {
+    let raw = String(input.value ?? "").trim();
+    if (raw === "") return optional ? 0 : null;
+    if (currency) raw = raw.replace(/^\$\s*/, "");
+    if (currency && /^\d{1,3}(,\d{3})+(\.\d{1,2})?$/.test(raw)) raw = raw.replace(/,/g, "");
+    const match = raw.match(/^(?:\d+([.,]\d*)?|[.,]\d+)$/);
+    if (!match || (raw.split(/[.,]/)[1] || "").replace(/0+$/, "").length > decimals) return null;
+    const value = Number(raw.replace(",", "."));
+    return Number.isFinite(value) && value <= max ? value : null;
+  }
+
+  function readQuickNumber(input, label, options, announce) {
+    const value = fieldNumber(input, options);
+    if (value !== null && (!options.positive || value > 0)) return value;
+    if (announce) {
+      if (input.id.startsWith("quick")) els.quickManualDetails.open = true;
       flagInvalid(input);
+      const min = options.positive ? "greater than 0" : "0 or more";
+      toast(`Enter ${label} of ${min}, up to ${options.max}, with at most ${options.decimals || 2} decimal places.`);
+    }
+    return null;
+  }
+
+  function deliveryNumbers(earningsInput, milesInput, minutesInput, announce = false) {
+    const earnings = readQuickNumber(earningsInput, "earnings", { currency: true, positive: true, max: 10000 }, announce);
+    if (earnings === null) return null;
+    const miles = readQuickNumber(milesInput, "miles", { max: 1000, decimals: 1 }, announce);
+    if (miles === null) return null;
+    const minutes = readQuickNumber(minutesInput, "minutes", { max: 1440, decimals: 1, optional: true }, announce);
+    if (minutes === null) return null;
+    return { earnings, miles, minutes };
+  }
+
+  function deliveryTime(dateInput, timeInput, original) {
+    const date = dateInput.value;
+    const time = timeInput.value;
+    const result = combineLocalDateTime(date, time, original);
+    const badDate = !date || localDateInputValue(result) !== date;
+    if (badDate || !time || localTimeInputValue(result) !== time) {
+      if (dateInput === els.quickDateInput) els.quickManualDetails.open = true;
+      flagInvalid(badDate ? dateInput : timeInput);
+      toast("Choose a valid local delivery date and time.");
       return null;
     }
-    const value = num(raw);
-    if ((!allowZero && value <= 0) || (allowZero && value < 0)) {
-      toast(`${label} must be ${allowZero ? "0 or more" : "greater than 0"}.`);
-      flagInvalid(input);
-      return null;
+    // Keep sub-minute precision on edits. A delivery in a shift's first minute
+    // would otherwise round down to a time before its start and miss the recap.
+    if (original && date === localDateInputValue(original) && time === localTimeInputValue(original)) {
+      return new Date(original);
     }
-    return value;
+    return result;
+  }
+
+  function readOffer() {
+    return {
+      pay: fieldNumber(els.offerPayInput, { currency: true, max: 10000 }),
+      miles: fieldNumber(els.offerMilesInput, { max: 1000, decimals: 1 }),
+      minutes: fieldNumber(els.offerMinutesInput, { max: 1440, decimals: 0 })
+    };
   }
 
   function setQuickScanState(state, message) {
@@ -3846,7 +4045,7 @@
   }
 
   function setScanBusy(kind, busy) {
-    const ids = kind === "quick" ? ["quickSaveBtn", "quickSaveAnotherBtn"] : ["saveOcrBtn", "applyOcrBtn"];
+    const ids = kind === "quick" ? ["quickSaveBtn", "quickSaveAnotherBtn"] : ["saveOcrBtn", "applyOcrBtn", "saveDeliveryBtn", "saveAddAnotherBtn"];
     ids.forEach((id) => { if ($(id)) $(id).disabled = busy; });
     $(kind === "quick" ? "quickContinueManualBtn" : "continueManualBtn")?.classList[busy ? "remove" : "add"]("hidden");
   }
@@ -4032,15 +4231,12 @@
       flagInvalid(els.quickCompanyInput);
       return;
     }
-    const earnings = readQuickNumber(els.quickEarningsInput, "earnings", { required: true, allowZero: false });
-    if (earnings === null) return;
-    const miles = readQuickNumber(els.quickMilesInput, "miles", { required: true, allowZero: true });
-    if (miles === null) return;
-    const minutes = readQuickNumber(els.quickMinutesInput, "minutes", { required: false, allowZero: true });
-    if (minutes === null) return;
-
+    const numbers = deliveryNumbers(els.quickEarningsInput, els.quickMilesInput, els.quickMinutesInput, true);
+    if (!numbers) return;
+    const { earnings, miles, minutes } = numbers;
     const savedAt = new Date();
-    const deliveryTimestamp = combineLocalDateTime(els.quickDateInput?.value, els.quickTimeInput?.value, quickOCRParsed?.capturedAt || savedAt);
+    const deliveryTimestamp = deliveryTime(els.quickDateInput, els.quickTimeInput, quickOCRParsed?.capturedAt || savedAt);
+    if (!deliveryTimestamp) return;
     const quickOriginalTimestamp = quickOCRParsed?.capturedAt && validDateValue(quickOCRParsed.capturedAt)
       ? new Date(quickOCRParsed.capturedAt)
       : null;
@@ -4078,15 +4274,9 @@
     render();
     toast(`Saved ${money.format(delivery.earnings)} from ${delivery.company}.`);
     if (options.addAnother) {
+      setQuickAddDefaults(true);
       els.quickCompanyInput.value = delivery.company;
-      els.quickZoneInput.value = delivery.zone || settings.defaultZone || "";
-      [els.quickEarningsInput, els.quickMilesInput, els.quickMinutesInput, els.quickNotesInput, els.quickMerchantInput].forEach((input) => {
-        input.value = "";
-        input.classList.remove("invalid");
-      });
-      clearQuickScan(true);
-      els.quickNotesDetails.open = false;
-      renderQuickAddPreview();
+      els.quickZoneInput.value = delivery.zone;
       $("quickUploadBtn")?.focus();
       return;
     }
@@ -4191,16 +4381,13 @@
   }
 
   function renderOCRSavePreview() {
-    const earnings = num(els.ocrEarningsInput.value);
-    const milesRaw = String(els.ocrMilesInput.value || "").trim();
-    const miles = num(milesRaw);
-    const minutes = num(els.ocrMinutesInput.value);
-    const merchant = cleanText(els.ocrMerchantInput?.value || "", 120);
-    if (!earnings || earnings <= 0 || milesRaw === "" || miles < 0 || minutes < 0) {
+    const numbers = deliveryNumbers(els.ocrEarningsInput, els.ocrMilesInput, els.ocrMinutesInput);
+    if (!numbers) {
       els.ocrSavePreview.className = "delivery-preview warning";
       els.ocrSavePreview.textContent = "Review company, earnings, miles, and optional minutes before saving.";
       return;
     }
+    const { earnings, miles, minutes } = numbers;
     const profit = estimatedDeliveryProfit({ earnings, miles });
     const perMile = grossDollarPerMile(earnings, miles);
     const perMileText = miles > 0 ? `${money.format(perMile)}/mi gross` : "No miles entered";
@@ -4217,6 +4404,7 @@
     if (!parsed) return;
     const reviewed = readOCRReviewFields();
     if (!reviewed) return;
+    appliedOCR = true;
     els.companyInput.value = reviewed.company;
     els.earningsInput.value = reviewed.earnings.toFixed(2);
     els.milesInput.value = reviewed.miles.toFixed(1);
@@ -4231,27 +4419,12 @@
 
   function readOCRReviewFields() {
     const company = allowedCompanies.has(els.ocrCompanyInput.value) ? els.ocrCompanyInput.value : "Other";
-    const earnings = num(els.ocrEarningsInput.value);
-    const milesRaw = String(els.ocrMilesInput.value || "").trim();
-    const miles = num(milesRaw);
-    const minutes = num(els.ocrMinutesInput.value);
+    const numbers = deliveryNumbers(els.ocrEarningsInput, els.ocrMilesInput, els.ocrMinutesInput, true);
+    if (!numbers) return null;
+    const { earnings, miles, minutes } = numbers;
     const merchant = cleanText(els.ocrMerchantInput?.value || "", 120);
-    const capturedAt = combineLocalDateTime(els.ocrDateInput?.value, els.ocrTimeInput?.value, lastOCRParsed?.capturedAt || new Date());
-    if (!earnings || earnings <= 0) {
-      toast("Review OCR earnings before saving.");
-      flagInvalid(els.ocrEarningsInput);
-      return null;
-    }
-    if (milesRaw === "" || miles < 0) {
-      toast("Review OCR miles before saving.");
-      flagInvalid(els.ocrMilesInput);
-      return null;
-    }
-    if (minutes < 0) {
-      toast("Minutes cannot be negative.");
-      flagInvalid(els.ocrMinutesInput);
-      return null;
-    }
+    const capturedAt = deliveryTime(els.ocrDateInput, els.ocrTimeInput, lastOCRParsed?.capturedAt);
+    if (!capturedAt) return null;
     const originalTimestamp = lastOCRParsed?.capturedAt && validDateValue(lastOCRParsed.capturedAt)
       ? new Date(lastOCRParsed.capturedAt)
       : null;
@@ -4272,6 +4445,10 @@
   function saveReviewedOCR() {
     if (activeScan?.kind === "full") return toast("Wait for the scan or choose Continue manually.");
     if (!lastOCRParsed) return toast("Scan a screenshot before saving OCR results.");
+    if (els.editDeliveryId.value) {
+      applyParsedResult(lastOCRParsed);
+      return;
+    }
     const reviewed = readOCRReviewFields();
     if (!reviewed) return;
     const now = new Date().toISOString();
@@ -4306,6 +4483,8 @@
   }
 
   function clearOCR(clearFile = true) {
+    appliedOCR = false;
+    clearDraftFields("ocrReview");
     cancelScan("full");
     fullScanGeneration += 1;
     lastOCRText = "";
@@ -4792,23 +4971,14 @@
 
   function saveDelivery(event, options = {}) {
     event.preventDefault();
-    const earnings = num(els.earningsInput.value);
-    const milesRaw = String(els.milesInput.value || "").trim();
-    const miles = num(els.milesInput.value);
-    const minutes = num(els.minutesInput.value);
+    if (activeScan?.kind === "full") return toast("Wait for the scan or choose Continue manually.");
+    const numbers = deliveryNumbers(els.earningsInput, els.milesInput, els.minutesInput, true);
+    if (!numbers) return;
+    const { earnings, miles, minutes } = numbers;
     const selectedCompany = els.companyInput.value || settings.defaultCompany || "Other";
     const company = allowedCompanies.has(selectedCompany) ? selectedCompany : "Other";
-
-    if (!earnings || earnings <= 0) {
-      toast("Enter the delivery earnings first.");
-      flagInvalid(els.earningsInput);
-      return;
-    }
-    if (milesRaw === "" || miles < 0) {
-      toast("Enter delivery miles, or 0 if mileage is not available yet.");
-      flagInvalid(els.milesInput);
-      return;
-    }
+    const scan = appliedOCR ? lastOCRParsed : null;
+    const scanText = scan ? lastOCRText : "";
 
     const existingId = els.editDeliveryId.value;
     const existing = existingId ? deliveries.find((d) => d.id === existingId) : null;
@@ -4816,17 +4986,10 @@
       return toast("This delivery changed in another window. Your draft is intact; reopen the latest delivery before editing.");
     }
     const savedAt = new Date();
-    const deliveryTimestamp = combineLocalDateTime(
-      els.deliveryDateInput?.value,
-      els.deliveryTimeInput?.value,
-      existing?.createdAt || lastOCRParsed?.capturedAt || savedAt
-    );
-    const originalDeliveryTimestamp = existing?.createdAt && validDateValue(existing.createdAt)
-      ? new Date(existing.createdAt)
-      : lastOCRParsed?.capturedAt && validDateValue(lastOCRParsed.capturedAt)
-        ? new Date(lastOCRParsed.capturedAt)
-        : null;
-    const deliveryTimestampCorrected = originalDeliveryTimestamp && Math.abs(deliveryTimestamp - originalDeliveryTimestamp) >= 60000;
+    const originalTimestamp = existing?.createdAt || scan?.capturedAt;
+    const deliveryTimestamp = deliveryTime(els.deliveryDateInput, els.deliveryTimeInput, originalTimestamp || savedAt);
+    if (!deliveryTimestamp) return;
+    const deliveryTimestampCorrected = originalTimestamp && deliveryTimestamp.getTime() !== new Date(originalTimestamp).getTime();
     const now = savedAt.toISOString();
     const delivery = normalizeDelivery({
       id: existingId || makeId(),
@@ -4834,39 +4997,50 @@
       earnings,
       miles,
       minutes,
-      zone: els.zoneInput.value || settings.defaultZone || "",
-      merchant: els.merchantInput?.value || existing?.merchant || "",
+      zone: els.zoneInput.value,
+      merchant: els.merchantInput.value,
+      tags: existing?.tags || [],
       notes: els.notesInput.value,
-      source: existing ? existing.source : (lastOCRText ? "ocr" : "manual"),
-      ocrText: lastOCRText || existing?.ocrText || "",
-      ocrConfidence: lastOCRParsed?.confidence || existing?.ocrConfidence || 0,
+      source: existing ? existing.source : (scanText ? "ocr" : "manual"),
+      ocrText: scanText || existing?.ocrText || "",
+      ocrConfidence: scan?.confidence || existing?.ocrConfidence || 0,
       createdAt: deliveryTimestamp.toISOString(),
-      capturedAt: deliveryTimestamp.toISOString(),
+      capturedAt: existing?.capturedAt || scan?.capturedAt || deliveryTimestamp.toISOString(),
       timestampSource: deliveryTimestampCorrected
         ? "manual"
-        : (existing?.timestampSource || (lastOCRText ? (lastOCRParsed?.timestampSource || "ocr") : "manual")),
+        : (existing?.timestampSource || (scanText ? (scan?.timestampSource || "ocr") : "manual")),
       timestampConfidence: deliveryTimestampCorrected
         ? 100
-        : (existing?.timestampConfidence || (lastOCRText ? (lastOCRParsed?.timestampConfidence || 50) : 100)),
+        : (existing?.timestampConfidence || (scanText ? (scan?.timestampConfidence || 50) : 100)),
       timestampEvidence: deliveryTimestampCorrected
         ? ["user corrected delivery date/time"]
-        : (existing?.timestampEvidence || lastOCRParsed?.timestampEvidence || []),
+        : (existing?.timestampEvidence || scan?.timestampEvidence || []),
       updatedAt: now,
       version: DATA_VERSION
     });
     if (!delivery) return toast("Could not save this delivery. Check the fields and try again.");
 
-    if (lastOCRText && lastOCRParsed) recordOCRCorrection(lastOCRParsed, { company, earnings, miles, minutes, merchant: delivery.merchant, merchantType: delivery.merchantType }, lastOCRText, "review", false);
+    if (scanText && scan) recordOCRCorrection(scan, { company, earnings, miles, minutes, merchant: delivery.merchant, merchantType: delivery.merchantType }, scanText, "review", false);
     if (existingId) deliveries = deliveries.map((d) => d.id === existingId ? delivery : d);
     else deliveries.push(delivery);
     if (!writeJSON(STORE_KEY, deliveries)) return;
+    const nextDay = manualDay ? delivery.date : "";
     clearForm(!options.stayOnForm);
+    if (options.stayOnForm && nextDay) {
+      manualDay = nextDay;
+      els.deliveryDateInput.value = nextDay;
+      els.deliveryTimeInput.value = localTimeInputValue(delivery.createdAt);
+    }
     render();
     if (!options.stayOnForm) showSavedDeliveryDay(delivery);
     toast(`${existingId ? "Updated" : "Saved"} ${money.format(delivery.earnings)} from ${company}.`);
   }
 
   function clearForm(keepCompany = true) {
+    clearDraftFields("tab-add");
+    manualDay = "";
+    $("addTitle").textContent = "Add delivery";
+    $("scanPanel").hidden = false;
     els.editDeliveryId.value = "";
     editedDeliveryVersion = null;
     if (!keepCompany) els.companyInput.value = settings.defaultCompany || "DoorDash";
@@ -4887,7 +5061,15 @@
 
   function editDelivery(id) {
     const d = deliveries.find((item) => item.id === id);
-    if (!d) return;
+    if (!d || d.deleted) return;
+    if (hasDeliveryDraft() && !confirm("Discard the open delivery draft to edit this delivery?")) {
+      showTab("add");
+      return;
+    }
+    clearForm(false);
+    $("addTitle").textContent = "Edit delivery";
+    $("scanPanel").hidden = true;
+    $("extraDetails").open = Boolean(d.merchant || d.notes);
     els.editDeliveryId.value = d.id;
     editedDeliveryVersion = JSON.stringify(d);
     els.companyInput.value = d.company;
@@ -4908,7 +5090,10 @@
   function duplicateDelivery(id) {
     const d = deliveries.find((item) => item.id === id);
     if (!d) return;
-    const copy = normalizeDelivery({ ...d, id: makeId(), source: "manual", ocrText: "", ocrConfidence: 0, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), notes: d.notes ? `${d.notes} duplicate` : "" });
+    const now = new Date().toISOString();
+    const copy = normalizeDelivery({ ...d, id: makeId(), source: "manual", ocrText: "", ocrConfidence: 0,
+      createdAt: now, capturedAt: now, updatedAt: now, timestampSource: "manual", timestampConfidence: 100,
+      timestampEvidence: [], notes: d.notes ? `${d.notes} duplicate` : "" });
     if (!copy) return;
     deliveries.push(copy);
     if (!writeJSON(STORE_KEY, deliveries)) return;
@@ -4952,36 +5137,54 @@
   }
 
   function saveSettings() {
+    const limits = [
+      [els.goalInput, 1, 100000, 2, "daily goal"], [els.gasPriceInput, 0, 20, 2, "gas price"],
+      [els.mpgInput, 1, 200, 1, "MPG"], [els.maintenanceInput, 0, 10, 2, "maintenance"],
+      [els.minPerMileInput, 0, 50, 2, "minimum per mile"], [els.minPerHourInput, 0, 500, 2, "minimum per hour"],
+      [els.minPayoutInput, 0, 500, 2, "minimum payout"], [els.maxMilesInput, 0, 1000, 1, "maximum miles"]
+    ];
+    if (els.taxRateModeInput.value === "custom") limits.push([els.taxRateInput, 0, 10, 3, "mileage rate"]);
+    const values = new Map();
+    for (const [input, min, max, decimals, name] of limits) {
+      const value = fieldNumber(input, { decimals, max, currency: decimals === 2 });
+      if (value === null || value < min) {
+        flagInvalid(input);
+        return toast(`Enter a ${name} between ${min} and ${max} (up to ${decimals} decimal places).`);
+      }
+      values.set(input, value);
+    }
     settings = normalizeSettings({
-      dailyGoal: els.goalInput.value,
+      dailyGoal: values.get(els.goalInput),
       defaultCompany: els.defaultCompanyInput.value,
-      gasPrice: els.gasPriceInput.value,
-      mpg: els.mpgInput.value,
-      maintenancePerMile: els.maintenanceInput.value,
+      gasPrice: values.get(els.gasPriceInput),
+      mpg: values.get(els.mpgInput),
+      maintenancePerMile: values.get(els.maintenanceInput),
       mileageDeductionMode: els.taxRateModeInput.value,
-      taxMileageRate: els.taxRateInput.value,
-      minPerMile: els.minPerMileInput.value,
-      minPerHour: els.minPerHourInput.value,
-      minPayout: els.minPayoutInput.value,
-      maxMiles: els.maxMilesInput.value,
+      taxMileageRate: values.get(els.taxRateInput),
+      minPerMile: values.get(els.minPerMileInput),
+      minPerHour: values.get(els.minPerHourInput),
+      minPayout: values.get(els.minPayoutInput),
+      maxMiles: values.get(els.maxMilesInput),
       defaultZone: els.defaultZoneInput.value,
       customZones: settings.customZones || []
     });
     if (!writeJSON(SETTINGS_KEY, settings)) return;
-    els.companyInput.value = settings.defaultCompany;
-    els.offerCompanyInput.value = settings.defaultCompany;
-    els.offerZoneInput.value = settings.defaultZone || "";
-    if (els.offerNoteInput) els.offerNoteInput.value = "";
-    els.zoneInput.value = settings.defaultZone || "";
+    clearDraftFields("tab-settings");
+    if (!hasDeliveryDraft()) {
+      els.companyInput.value = settings.defaultCompany;
+      els.zoneInput.value = settings.defaultZone;
+    }
+    if (!["offerCompanyInput", "offerZoneInput", "offerPayInput", "offerMilesInput", "offerMinutesInput", "offerNoteInput"].some(id => dirtyFields.has(id))) {
+      els.offerCompanyInput.value = settings.defaultCompany;
+      els.offerZoneInput.value = settings.defaultZone;
+    }
     render();
     showTab("today");
     toast("Settings saved.");
   }
 
   function decisionFromCurrentOffer() {
-    const pay = num(els.offerPayInput.value);
-    const miles = num(els.offerMilesInput.value);
-    const minutes = num(els.offerMinutesInput.value);
+    const { pay, miles, minutes } = readOffer();
     const evaluation = evaluateOffer(pay, miles, minutes);
     if (evaluation.kind === "neutral" || pay <= 0 || miles < 0 || minutes <= 0) return null;
     return normalizeDecision({
@@ -5158,7 +5361,7 @@
       grouped.get(key).push(delivery);
     });
     return [...grouped.entries()].map(([date, rows]) => {
-      const summary = ProfitEngine.summarizeRows(rows, { config: settings, activeShift: false });
+      const summary = calculateForDay(rows, workSummaryForDay(date, rows));
       return [
         date,
         summary.earnings,
@@ -5306,27 +5509,53 @@
       return { valid: false, message: "Backup file must be a JSON object." };
     }
     const hasDeliveries = Array.isArray(parsed.deliveries);
+    const decisionsIncluded = Array.isArray(parsed.decisions);
+    if (("deliveries" in parsed && !hasDeliveries) || ("decisions" in parsed && !decisionsIncluded)) {
+      return { valid: false, message: "Invalid backup list. No saved data changed." };
+    }
     const rawDecisions = Array.isArray(parsed.decisions) ? parsed.decisions : [];
     const importedDecisions = normalizeDecisions(rawDecisions);
     const ocrLearningIncluded = Boolean(parsed.ocrLearning && typeof parsed.ocrLearning === "object" && !Array.isArray(parsed.ocrLearning));
     const importedOCRLearning = normalizeOCRLearning(parsed.ocrLearning);
     const settingsIncluded = Boolean(parsed.settings && typeof parsed.settings === "object" && !Array.isArray(parsed.settings));
     const shiftIncluded = Boolean(parsed.shift && typeof parsed.shift === "object" && !Array.isArray(parsed.shift));
-    if (!hasDeliveries && !settingsIncluded && !shiftIncluded) {
-      return { valid: false, message: "Backup must include deliveries, settings, or shift data." };
+    if (("settings" in parsed && !settingsIncluded) || ("shift" in parsed && !shiftIncluded) ||
+        ("ocrLearning" in parsed && !ocrLearningIncluded)) {
+      return { valid: false, message: "Backup has a damaged section. No saved data changed." };
+    }
+    if (!hasDeliveries && !decisionsIncluded && !settingsIncluded && !shiftIncluded && !ocrLearningIncluded) {
+      return { valid: false, message: "Backup contains no GigLens data." };
+    }
+    const importedShift = shiftIncluded ? normalizeShift(parsed.shift) : null;
+    const history = parsed.shift?.shiftHistory;
+    if ((shiftIncluded && parsed.shift.active && !importedShift.active) ||
+        (history !== undefined && (!Array.isArray(history) || history.length !== importedShift.shiftHistory.length))) {
+      return { valid: false, message: "Invalid shift history. No saved data changed." };
     }
     const rawDeliveries = hasDeliveries ? parsed.deliveries : [];
+    const invalidAmount = value => value != null && value !== "" &&
+      (!["number", "string"].includes(typeof value) || fieldNumber({ value }, { currency: true }) === null);
+    if (rawDeliveries.some(d => !d || invalidAmount(d.earnings) || invalidAmount(d.miles) || invalidAmount(d.minutes)) ||
+        rawDecisions.some(d => !d || Array.isArray(d) || typeof d !== "object" ||
+          (!d.outcome && d.pay == null && d.earnings == null) || invalidAmount(d.pay ?? d.earnings) ||
+          invalidAmount(d.miles) || invalidAmount(d.minutes) || (d.createdAt && !validDateValue(d.createdAt)))) {
+      return { valid: false, message: "Invalid pay, distance, time, or decision in the backup. No saved data changed." };
+    }
     const importedDeliveries = rawDeliveries
       .map((d) => normalizeDelivery({ ...d, source: validSources.has(d?.source) ? d.source : "import" }))
       .filter(Boolean);
-    if (rawDeliveries.length && !importedDeliveries.length) {
-      return { valid: false, message: "Backup contains deliveries, but none are valid GigLens records." };
+    if (importedDeliveries.length !== rawDeliveries.length || importedDecisions.length !== rawDecisions.length ||
+        new Set(importedDeliveries.map(d => d.id)).size !== importedDeliveries.length ||
+        new Set(importedDecisions.map(d => d.id)).size !== importedDecisions.length) {
+      return { valid: false, message: "Backup contains invalid records or duplicate IDs. No saved data changed." };
     }
     return {
       valid: true,
       app: cleanText(parsed.app || "Unknown app", 80),
       exportedAt: parsed.exportedAt || parsed.savedAt || null,
       appDataVersion: parsed.appDataVersion || parsed.dataVersion || parsed.version || "unknown",
+      deliveriesIncluded: hasDeliveries,
+      decisionsIncluded,
       deliveries: importedDeliveries,
       decisions: importedDecisions,
       decisionCount: importedDecisions.length,
@@ -5337,7 +5566,7 @@
       settingsIncluded,
       shiftIncluded,
       settings: settingsIncluded ? normalizeSettings(parsed.settings) : null,
-      shift: shiftIncluded ? normalizeShift(parsed.shift) : null
+      shift: importedShift
     };
   }
 
@@ -5353,8 +5582,8 @@
     if (els.importPreviewStatus) els.importPreviewStatus.textContent = "Validated";
     if (els.importPreviewMeta) {
       els.importPreviewMeta.innerHTML = `
-        <div><span>Deliveries</span><strong>${pendingImport.deliveryCount}</strong></div>
-        <div><span>Decisions</span><strong>${pendingImport.decisionCount || 0}</strong></div>
+        <div><span>Deliveries</span><strong>${pendingImport.deliveriesIncluded ? pendingImport.deliveryCount : "Not included"}</strong></div>
+        <div><span>Decisions</span><strong>${pendingImport.decisionsIncluded ? pendingImport.decisionCount : "Not included"}</strong></div>
         <div><span>Scanner learning</span><strong>${pendingImport.ocrLearningIncluded ? `${pendingImport.correctionCount || 0} included` : "Not included"}</strong></div>
         <div><span>Settings</span><strong>${pendingImport.settingsIncluded ? "Included" : "Not included"}</strong></div>
         <div><span>Shift</span><strong>${pendingImport.shiftIncluded ? "Included" : "Not included"}</strong></div>
@@ -5367,9 +5596,9 @@
   function updateImportModeHelp() {
     if (!els.importModeHelp || !els.importModeInput) return;
     if (els.importModeInput.value === "replace") {
-      els.importModeHelp.textContent = "Replace stores an emergency rollback first, then replaces deliveries and uses backup settings/shift when included.";
+      els.importModeHelp.textContent = "Replace saves a rollback first. Only included sections are replaced. Empty lists clear their saved records.";
     } else {
-      els.importModeHelp.textContent = "Merge keeps your current settings and shift state, adds new deliveries, and skips duplicate delivery IDs.";
+      els.importModeHelp.textContent = "Merge adds new deliveries, decisions and scan corrections. It keeps your settings, shifts and existing records.";
     }
   }
 
@@ -5391,7 +5620,14 @@
         return;
       }
       pendingImport = validation;
+      // Settings and shift state can only be restored through an explicit replacement.
+      const canMerge = validation.deliveriesIncluded || validation.decisionsIncluded || validation.ocrLearningIncluded;
+      const mergeOption = els.importModeInput.querySelector?.('option[value="merge"]');
+      if (mergeOption) mergeOption.disabled = !canMerge;
+      els.importModeInput.value = canMerge ? "merge" : "replace";
+      openExports();
       renderImportPreview();
+      els.importPreview.scrollIntoView?.({ block: "center" });
       toast(`Backup validated: ${validation.deliveryCount} deliveries ready to import.`);
     } catch (err) {
       console.error(err);
@@ -5409,15 +5645,8 @@
   }
 
   function mergeImportedDeliveries(currentDeliveries, importedDeliveries) {
-    const seen = new Set();
-    const merged = [];
-    currentDeliveries.forEach((delivery) => {
-      const normalized = normalizeDelivery(delivery);
-      if (normalized && !seen.has(normalized.id)) {
-        seen.add(normalized.id);
-        merged.push(normalized);
-      }
-    });
+    const seen = new Set(currentDeliveries.map(delivery => delivery.id));
+    const merged = currentDeliveries.slice();
     let added = 0;
     let skipped = 0;
     importedDeliveries.forEach((delivery) => {
@@ -5435,36 +5664,43 @@
     return { deliveries: merged, added, skipped };
   }
 
+  // Rollback and emergency copies can predate new stores. Omission never means erase.
+  function restoreIncludedSections(backup) {
+    if (backup.deliveriesIncluded) deliveries = backup.deliveries;
+    if (backup.decisionsIncluded) decisions = backup.decisions;
+    if (backup.ocrLearningIncluded) ocrLearning = backup.ocrLearning;
+    if (backup.settingsIncluded) settings = backup.settings;
+    if (backup.shiftIncluded) shift = backup.shift;
+    if (!persistNormalizedState()) return false;
+    if (backup.settingsIncluded) clearDraftFields("tab-settings");
+    render();
+    return true;
+  }
+
   function confirmImportBackup() {
     if (!pendingImport) return toast("Choose a backup file first.");
     const mode = els.importModeInput?.value === "replace" ? "replace" : "merge";
-    const verb = mode === "replace" ? "replace current local data" : "merge deliveries into current data";
+    const verb = mode === "replace" ? "replace the included sections" : "merge new records into current data";
     if (!confirm(`Confirm import and ${verb}? A rollback copy will be saved first.`)) return;
     saveImportRollback(`pre-${mode} import rollback`);
     if (mode === "replace") {
-      deliveries = normalizeDeliveries(pendingImport.deliveries);
-      decisions = normalizeDecisions(pendingImport.decisions || []);
-      if (pendingImport.ocrLearningIncluded) ocrLearning = normalizeOCRLearning(pendingImport.ocrLearning);
-      if (pendingImport.settingsIncluded) settings = normalizeSettings(pendingImport.settings);
-      if (pendingImport.shiftIncluded) shift = normalizeShift(pendingImport.shift);
-      if (!persistNormalizedState()) return;
-      render();
-      const count = deliveries.filter((d) => !d.deleted).length;
+      if (!restoreIncludedSections(pendingImport)) return;
       clearPendingImport();
-      toast(`Backup imported. Replaced local data with ${count} deliveries.`);
+      toast("Backup imported. Only the included sections were replaced.");
       return;
     }
     const result = mergeImportedDeliveries(deliveries, pendingImport.deliveries);
     deliveries = result.deliveries;
     const existingDecisionIds = new Set(decisions.map((item) => item.id));
-    for (const item of normalizeDecisions(pendingImport.decisions || [])) {
+    const previousCount = decisions.length;
+    for (const item of pendingImport.decisions) {
       if (!existingDecisionIds.has(item.id)) { decisions.push(item); existingDecisionIds.add(item.id); }
     }
-    ocrLearning = mergeOCRLearning(ocrLearning, pendingImport.ocrLearning);
+    if (pendingImport.ocrLearningIncluded) ocrLearning = mergeOCRLearning(ocrLearning, pendingImport.ocrLearning);
     if (!persistNormalizedState()) return;
     render();
     clearPendingImport();
-    toast(`Backup merged. Added ${result.added} deliveries; skipped ${result.skipped} duplicates.`);
+    toast(`Added ${result.added} deliveries and ${decisions.length - previousCount} decisions, skipped ${result.skipped} duplicates.`);
   }
 
   function restoreRollback() {
@@ -5473,13 +5709,7 @@
     if (!rollback || !validation.valid) return toast("No valid import rollback backup found.");
     if (!confirm(`Restore rollback from ${parseBackupDate(rollback.savedAt || rollback.exportedAt)}? This replaces current local data.`)) return;
     saveSafetySnapshot("before rollback restore");
-    deliveries = normalizeDeliveries(validation.deliveries);
-    decisions = normalizeDecisions(validation.decisions || []);
-    if (validation.ocrLearningIncluded) ocrLearning = normalizeOCRLearning(validation.ocrLearning);
-    settings = validation.settingsIncluded ? normalizeSettings(validation.settings) : settings;
-    shift = validation.shiftIncluded ? normalizeShift(validation.shift) : shift;
-    if (!persistNormalizedState()) return;
-    render();
+    if (!restoreIncludedSections(validation)) return;
     toast("Rollback restored.");
   }
 
@@ -5505,13 +5735,7 @@
     if (!backup || !validation.valid) return toast("No valid emergency backup or import rollback found.");
     if (!confirm(`Restore emergency backup from ${parseBackupDate(backup.savedAt || backup.exportedAt)}? This replaces current local data.`)) return;
     recoveryChanges[ROLLBACK_KEY] = JSON.parse(JSON.stringify(buildBackupPayload("pre-emergency-restore rollback")));
-    deliveries = normalizeDeliveries(validation.deliveries);
-    decisions = normalizeDecisions(validation.decisions || []);
-    if (validation.ocrLearningIncluded) ocrLearning = normalizeOCRLearning(validation.ocrLearning);
-    settings = validation.settingsIncluded ? normalizeSettings(validation.settings) : settings;
-    shift = validation.shiftIncluded ? normalizeShift(validation.shift) : shift;
-    if (!persistNormalizedState()) return;
-    render();
+    if (!restoreIncludedSections(validation)) return;
     toast("Emergency backup restored.");
   }
 
@@ -5520,6 +5744,7 @@
     saveSafetySnapshot("pre-settings-reset snapshot");
     settings = normalizeSettings({});
     if (!writeJSON(SETTINGS_KEY, settings)) return;
+    clearDraftFields("tab-settings");
     render();
     toast("Settings reset to defaults. Deliveries were kept.");
   }
@@ -5542,6 +5767,14 @@
     settings = normalizeSettings({});
     shift = normalizeShift({ active: false, startedAt: null, endedAt: null, shiftHistory: [] });
     if (!persistNormalizedState()) return;
+    dirtyFields.clear();
+    lastDeleted = null;
+    clearPendingImport();
+    clearForm(false);
+    clearOfferCalculator({ keepCompany: false });
+    els.customZoneInput.value = "";
+    $("historySearch").value = "";
+    $("historyCompany").value = "";
     render();
     toast("All active GigLens data cleared. Emergency restore remains available on this browser.");
   }
@@ -5563,9 +5796,7 @@
   }
 
   function saveOfferAsDelivery() {
-    const pay = num(els.offerPayInput.value);
-    const miles = num(els.offerMilesInput.value);
-    const minutes = num(els.offerMinutesInput.value);
+    const { pay, miles, minutes } = readOffer();
     const decision = evaluateOffer(pay, miles, minutes);
     if (decision.kind === "neutral") {
       renderDecision();
@@ -5664,6 +5895,8 @@
     els.resetDeliveriesBtn.addEventListener("click", mutate(resetDeliveriesOnly));
     els.clearAllDataBtn.addEventListener("click", mutate(clearAllLocalData));
     els.restoreRollbackBtn.addEventListener("click", mutate(restoreRollback));
+    $("importBtn").addEventListener("click", () => els.importInput.click());
+    $("privacyImportBtn").addEventListener("click", () => els.importInput.click());
     els.importInput.addEventListener("change", (event) => importBackup(event.target.files?.[0]));
     els.confirmImportBtn.addEventListener("click", mutate(confirmImportBackup));
     els.cancelImportBtn.addEventListener("click", () => { clearPendingImport(); toast("Import canceled."); });
@@ -5732,7 +5965,11 @@
     });
     window.visualViewport?.addEventListener("resize", updateSheetViewport);
     window.visualViewport?.addEventListener("scroll", updateSheetViewport);
-    const trackEdits = (event) => { formDirty = true; if (activeScan && event.target?.id) activeScan.dirty.add(event.target.id); };
+    const trackEdits = ({ target }) => {
+      if (!target?.id || target.type === "file") return;
+      if (target.closest("#tab-add, #tab-decide, #tab-settings, #quickAddSheet")) dirtyFields.add(target.id);
+      if (activeScan) activeScan.dirty.add(target.id);
+    };
     document.addEventListener("input", trackEdits);
     document.addEventListener("change", trackEdits);
     document.addEventListener("keydown", (event) => {
@@ -5757,6 +5994,11 @@
   function checkDayAndRender(full = false) {
     const key = todayKey();
     if (key !== lastDayKey) {
+      if (selectedCalendarDay === lastDayKey) {
+        selectedCalendarDay = key;
+        const today = dateFromDayKey(key);
+        calendarCursor = new Date(today.getFullYear(), today.getMonth(), 1);
+      }
       lastDayKey = key;
       render();
       return;
@@ -5783,7 +6025,7 @@
     };
     $("applyUpdateBtn")?.addEventListener("click", () => {
       if (!waitingWorker) return;
-      if ((formDirty || activeScan) && !confirm("Updating reloads the app and discards unsaved fields. Update now?")) return;
+      if ((dirtyFields.size || activeScan || lastOCRParsed || quickOCRParsed || pendingImport) && !confirm("Updating reloads the app and discards unsaved fields. Update now?")) return;
       updateApproved = true;
       waitingWorker.postMessage({ type: "APPLY_UPDATE" });
     });
@@ -5820,6 +6062,7 @@
     if (els.ocrDateInput) els.ocrDateInput.value = localDateInputValue(initialTimestamp);
     if (els.ocrTimeInput) els.ocrTimeInput.value = localTimeInputValue(initialTimestamp);
     renderZoneControls();
+    bindDashboard();
     setQuickAddDefaults(true);
     bindEvents();
     $("recoveryExportBtn")?.addEventListener("click", exportRecoveryData);

@@ -1168,7 +1168,7 @@ function runPwaOfflinePolishSmoke() {
   for (const asset of ['./index.html', './styles.css', './app.js', './manifest.json', './icons/giglens-icon-192.png', './icons/giglens-icon-512.png', './apple-touch-icon.png']) {
     if (!serviceWorker.includes(`"${asset}"`)) throw new Error(`service worker should cache core app shell assets: ${asset}`);
   }
-  for (const token of ['CACHE_VERSION = "v46-safari-reliability"', 'OFFLINE_FALLBACK', 'releaseAsset', 'APPLY_UPDATE', 'Tesseract CDN']) {
+  for (const token of ['CACHE_VERSION = "v47-driver-dashboard"', 'OFFLINE_FALLBACK', 'releaseAsset', 'APPLY_UPDATE', 'Tesseract CDN']) {
     if (!serviceWorker.includes(token)) throw new Error(`service worker missing PWA offline token: ${token}`);
   }
   if (!html.includes('id="offlineBanner"') || !css.includes('offline-banner')) {

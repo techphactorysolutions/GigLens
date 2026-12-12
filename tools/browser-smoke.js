@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Development-only WebKit QA. npm install; npx playwright install --with-deps webkit
+// Development-only WebKit and Chromium QA. npm install; npx playwright install --with-deps webkit
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -24,7 +24,7 @@ const server = https.createServer({key: fs.readFileSync(path.join(certificateDir
   res.setHeader('Content-Type', types[path.extname(file)] || 'application/octet-stream');
   res.setHeader('Cache-Control', 'no-cache');
   let data = fs.readFileSync(file);
-  if (updated && pathname === 'service-worker.js') data = Buffer.from(data.toString().replace('v46-safari-reliability', 'v46-browser-update-test'));
+  if (updated && pathname === 'service-worker.js') data = Buffer.from(data.toString().replace('v47-driver-dashboard', 'v47-browser-update-test'));
   res.end(data);
 });
 const text = 'Uber Eats\nExclusive\nPickup Starbucks\n$18.00\n4.0 miles\n20 min';
@@ -40,20 +40,108 @@ async function scanStub(context) {
     document.addEventListener('securitypolicyviolation', event => window.cspViolations.push(event.violatedDirective));
   }, { text });
 }
+async function dashboardFlow(browser, url, engine) {
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 393, height: 852 },
+    isMobile: true, hasTouch: true, timezoneId: 'America/Chicago' });
+  const errors = [];
+  context.on('weberror', error => errors.push(error.error().message));
+  const page = await context.newPage();
+  const other = await context.newPage();
+  page.setDefaultTimeout(8000);
+  other.setDefaultTimeout(8000);
+  const nav = async (p, tab) => p.locator(`.tab-btn[data-tab="${tab}"]`).tap();
+  const waitAmount = async (p, amount) => p.waitForFunction(expected => document.getElementById('todayEarned').textContent === expected, amount);
+  try {
+    await page.goto(url);
+    await other.goto(url);
+    await page.locator('#shiftBtn').tap();
+    await page.locator('#pauseShiftBtn').tap();
+    await page.locator('#pauseShiftBtn', { hasText: 'Resume' }).tap();
+    await page.locator('#pauseShiftBtn', { hasText: 'Pause' }).waitFor();
+    await page.locator('[data-open-add="manual"]').first().tap();
+    await page.locator('#earningsInput').fill('23.75');
+    await page.locator('#milesInput').fill('4.5');
+    await page.locator('#companyInput').selectOption('Uber Eats');
+    await page.locator('#extraDetails summary').tap();
+    await page.locator('#merchantInput').fill('Café Central');
+
+    await nav(page, 'today');
+    await page.locator('#editGoalBtn').tap();
+    await page.locator('#goalInput').fill('215');
+    await other.locator('#editGoalBtn').tap();
+    await other.locator('#gasPriceInput').fill('3.25');
+    await other.locator('#saveSettingsBtn').tap();
+    await page.waitForFunction(() => document.getElementById('gasPriceInput').value === '3.25');
+    assert.equal(await page.locator('#goalInput').inputValue(), '215', 'remote save preserves unsaved local settings');
+    await page.locator('#saveSettingsBtn').tap();
+    await page.locator('[data-open-add="manual"]').first().tap();
+    assert.equal(await page.locator('#merchantInput').inputValue(), 'Café Central');
+    assert.equal(await page.locator('#companyInput').inputValue(), 'Uber Eats');
+    await page.locator('#saveDeliveryBtn').tap();
+    await waitAmount(other, '$23.75');
+    await page.locator('#shiftBtn').tap();
+    await page.locator('#shiftBtn[data-running="false"]').waitFor();
+    await page.locator('#weekProfitBtn').tap();
+    assert.equal(await page.locator('#weekTotal').innerText(), '$22.62');
+    await page.locator('[data-week-day]').last().tap();
+    await page.locator('#tab-calendar.active').waitFor();
+    await nav(page, 'history');
+    await page.locator('#historySearch').fill('cafe');
+    await page.locator('#historyCompany').selectOption('DoorDash');
+    assert.match(await page.locator('#historyList').innerText(), /No matches/);
+    await page.locator('#historyCompany').selectOption('Uber Eats');
+    await page.locator('#historyList [data-edit]').tap();
+    await page.locator('#earningsInput').fill('26');
+    await page.locator('#saveDeliveryBtn').tap();
+    await waitAmount(page, '$26.00');
+    await nav(page, 'history');
+    page.once('dialog', d => d.accept());
+    await page.locator('#historyList [data-delete]').tap();
+    await waitAmount(other, '$0.00');
+    await page.locator('#toast button').tap();
+    await waitAmount(other, '$26.00');
+
+    await nav(page, 'settings');
+    await page.locator('summary', { hasText: 'Privacy and data controls' }).tap();
+    const picker = page.waitForEvent('filechooser');
+    await page.locator('#privacyImportBtn').tap();
+    await (await picker).setFiles({ name: 'settings.json', mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({ settings: { dailyGoal: 280 } })) });
+    await page.locator('#importPreview').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#importModeInput').inputValue(), 'replace');
+    page.once('dialog', d => d.accept());
+    await page.locator('#confirmImportBtn').tap();
+    await page.waitForFunction(() => document.getElementById('goalText').textContent === '$280');
+    await page.reload();
+    await waitAmount(page, '$26.00');
+    assert.equal(await page.locator('#goalText').textContent(), '$280');
+    assert.deepEqual(errors, []);
+    console.log(`PASS ${engine} shift breaks, draft sync, manual entry, weekly view, search, edit, undo and settings import`);
+  } finally { await context.close(); }
+}
+
+
 async function main() {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const url = `https://localhost:${server.address().port}/GigLens/`;
-  const browser = await playwright.webkit.launch({ headless: true, executablePath: process.env.GIGLENS_WEBKIT_EXECUTABLE });
+  const engine = process.env.GIGLENS_BROWSER === 'chromium' ? 'chromium' : 'webkit';
+  const browser = await playwright[engine].launch({
+    headless: true,
+    executablePath: engine === 'webkit' ? process.env.GIGLENS_WEBKIT_EXECUTABLE : process.env.GIGLENS_CHROMIUM_EXECUTABLE,
+    // Chromium's service worker needs to trust the temporary local HTTPS certificate.
+    args: engine === 'chromium' ? ['--ignore-certificate-errors'] : []
+  });
   try {
-    for (const [name, width, height] of (process.env.GIGLENS_PWA_ONLY ? [] : [['iPhone SE', 375, 667], ['iPhone portrait', 393, 852], ['iPhone landscape', 852, 393], ['iPad portrait', 768, 1024], ['iPad landscape', 1024, 768], ['iPad split view', 507, 768]])) {
-      const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width, height }, isMobile: true, hasTouch: true, deviceScaleFactor: 2, timezoneId: 'America/Chicago' });
+    if (!process.env.GIGLENS_PWA_ONLY) await dashboardFlow(browser, url, engine);
+    for (const [name, width, height] of (process.env.GIGLENS_PWA_ONLY ? [] : [['iPhone SE', 375, 667], ['iPhone portrait', 393, 852], ['iPhone landscape', 852, 393], ['iPad portrait', 768, 1024], ['iPad landscape', 1024, 768], ['iPad split view', 507, 768], ['Desktop', 1280, 900]])) {
+      const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width, height }, isMobile: width < 1100, hasTouch: true, deviceScaleFactor: 2, timezoneId: 'America/Chicago' });
       await scanStub(context);
       const page = await context.newPage(); const errors = [];
       page.on('pageerror', error => errors.push(error.message));
       page.on('requestfailed', request => console.log('REQUEST FAILED', request.url(), request.failure()));
       await page.goto(url);
       await page.waitForFunction(() => Boolean(document.getElementById('deliveryDateInput').value));
-      for (const tab of ['today', 'calendar', 'history', 'settings', 'analytics', 'add']) {
+      for (const tab of ['today', 'calendar', 'decide', 'history', 'settings', 'analytics', 'add']) {
         await page.locator(`.tab-btn[data-tab="${tab}"]`).evaluate(node => node.click());
         const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1);
         assert.equal(overflow, false, `${name}: ${tab} must not overflow horizontally`);
@@ -76,7 +164,7 @@ async function main() {
       }
       await page.locator('#quickEarningsInput').fill('12.50'); await page.locator('#quickMilesInput').fill('3.2');
       await page.locator('#quickSaveBtn').tap();
-      await page.waitForFunction(() => JSON.parse(localStorage.getItem('giglens.state.v2')).values['giglens.deliveries.v1'].length === 1);
+      await page.waitForFunction(() => JSON.parse(localStorage.getItem('giglens.state.v2'))?.values['giglens.deliveries.v1'].length === 1);
       assert.equal(await page.locator('#quickAddSheet').evaluate(n => n.classList.contains('hidden')), true);
       assert.equal(await page.locator('#quickAddOpenBtn').evaluate(n => n === document.activeElement), true);
       if (name === 'iPhone portrait') await page.setViewportSize({ width, height });
@@ -110,7 +198,7 @@ async function main() {
         fs.mkdirSync(process.env.GIGLENS_SCREENSHOT_DIR, { recursive: true });
         await page.screenshot({ path: path.join(process.env.GIGLENS_SCREENSHOT_DIR, name.replaceAll(' ', '-') + '.png'), fullPage: false, animations: 'disabled' });
       }
-      console.log(`PASS WebKit ${name} (${width}×${height}): layout, touch save, focus, real image preparation, scan edits/cancel, charts/CSP`);
+      console.log(`PASS ${engine} ${name} (${width}×${height}): layout, touch save, focus, real image preparation, scan edits/cancel, charts/CSP`);
       await context.close();
     }
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
@@ -144,7 +232,7 @@ async function main() {
     page.once('dialog', dialog => dialog.accept());
     const reload = page.waitForEvent('load'); await page.locator('#applyUpdateBtn').click(); await reload;
     assert.ok(await page.locator('#todayEarned').textContent());
-    console.log('PASS WebKit installed offline reload, waiting update, multi-window protection, approved update reload');
+    console.log(`PASS ${engine} installed offline reload, waiting update, multi-window protection, approved update reload`);
     await context.close();
   } finally { await browser.close(); }
 }
