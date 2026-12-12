@@ -1,3 +1,13 @@
+## 4.7.0 — Driver dashboard and reliability
+
+- Show daily goal progress, estimated profit, distance, orders and pay rates on Today. Add a seven-day earnings and profit chart, platform totals, recent edits and direct manual entry.
+- Add search, platform filters and matching gross totals in History. Keep full-ledger CSV and JSON exports available.
+- Reconcile daily rates and work time across the dashboard, calendar, history and daily summary export. Split overnight shifts and breaks at local midnight.
+- Preserve drafts across windows and tab changes. Keep timestamps and tags when editing. Reject ambiguous or malformed input before saving and prevent pending scans from overwriting manual entries.
+- Preserve omitted sections during import, rollback and emergency restore. Reject duplicate IDs in imported records. Keep older shifts and allow additional saves beyond 2,000 logged decisions.
+- Restore the required icon paths and test directories, update the offline cache and support on-device OCR engine initialization under the page's content security policy.
+- Add regressions for storage, time changes, scan state, search and recovery, plus end-to-end touch and offline checks in WebKit and Chromium.
+
 ## 4.6.0 — Safari reliability
 
 - Commit all stores and recovery snapshots atomically; preserve drafts on quota/blocked storage errors and preserve corrupt raw data.

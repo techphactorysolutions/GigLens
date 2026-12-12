@@ -124,7 +124,7 @@ async function scannerCases() {
 }
 async function serviceWorkerCases() {
   const listeners = {}; const scope = 'https://example.test/GigLens/'; let skip = 0, network = 0;
-  let clients = [{ id: 'one', url: scope }]; let cached = new Response('release 4.6');
+  let clients = [{ id: 'one', url: scope }]; let cached = new Response('release 4.7');
   const cache = { addAll: async requests => { for (const r of requests) assert.ok(fs.existsSync(new URL(r.url).pathname.replace('/GigLens/', '') || '.')); }, match: async () => cached };
   const context = { console: quiet, Request, Response, URL, AbortController, setTimeout, clearTimeout,
     caches: { open: async () => cache, keys: async () => ['unrelated-cache'], delete: async () => { throw new Error('unrelated cache deleted'); } },
@@ -134,7 +134,7 @@ async function serviceWorkerCases() {
   let work; listeners.install({ waitUntil: task => { work = task; } }); await work; assert.equal(skip, 0);
   listeners.activate({ waitUntil: task => { work = task; } }); await work;
   const response = await vm.runInNewContext('releaseAsset(new Request("https://example.test/GigLens/app.js"), false)', context);
-  assert.equal(await response.text(), 'release 4.6'); assert.equal(network, 0, 'cached release must not mix new network assets');
+  assert.equal(await response.text(), 'release 4.7'); assert.equal(network, 0, 'cached release must not mix new network assets');
   cached = null;
   const online = await vm.runInNewContext('releaseAsset(new Request("https://example.test/GigLens/"), true)', context);
   assert.equal(await online.text(), 'online');

@@ -65,8 +65,8 @@ class GigLensStaticAppTests(unittest.TestCase):
         self.assertIn('standalone', manifest.get('display_override', []))
         self.assertEqual(manifest.get('start_url'), './')
         self.assertEqual(manifest.get('scope'), './')
-        self.assertEqual(manifest.get('theme_color'), '#07111f')
-        self.assertEqual(manifest.get('background_color'), '#07111f')
+        self.assertEqual(manifest.get('theme_color'), '#090f17')
+        self.assertEqual(manifest.get('background_color'), '#090f17')
         self.assertIn('finance', manifest.get('categories', []))
         self.assertFalse(manifest.get('prefer_related_applications'))
         for icon in manifest.get('icons', []):
@@ -84,7 +84,7 @@ class GigLensStaticAppTests(unittest.TestCase):
         self.assertIn('./manifest.json', cached_assets)
         self.assertIn('./icons/giglens-icon-192.png', cached_assets)
         self.assertIn('./icons/giglens-icon-512.png', cached_assets)
-        self.assertIn('CACHE_VERSION = "v46-safari-reliability"', self.service_worker)
+        self.assertIn('CACHE_VERSION = "v47-driver-dashboard"', self.service_worker)
         self.assertIn('OFFLINE_FALLBACK = "./index.html"', self.service_worker)
         self.assertIn('releaseAsset(request, navigation)', self.service_worker)
         self.assertIn('coreURLs.has(url.href)', self.service_worker)
@@ -449,7 +449,7 @@ class GigLensStaticAppTests(unittest.TestCase):
         combined = self.html + self.app_js + (PROJECT_ROOT / 'styles.css').read_text(encoding='utf-8')
         required_labels = [
             'Backup preview', 'Review before importing', 'Import mode',
-            'Merge deliveries with current data', 'Replace current local data',
+            'Merge new records', 'Replace included sections',
             'Confirm Import', 'Cancel Import'
         ]
         for label in required_labels:
@@ -554,7 +554,7 @@ class GigLensStaticAppTests(unittest.TestCase):
         for token in [
             'apple-mobile-web-app-capable', 'application-name', 'color-scheme',
             'offline-banner', 'Offline mode is active', 'updateNetworkStatus',
-            'serviceWorker', 'v46-safari-reliability', 'OFFLINE_FALLBACK',
+            'serviceWorker', 'v47-driver-dashboard', 'OFFLINE_FALLBACK',
             'cacheCoreAssets', 'deleteOldCaches', 'releaseAsset',
             'screenshot OCR requires internet', 'OCR library is not loaded yet'
         ]:
@@ -980,7 +980,7 @@ class GigLensStaticAppTests(unittest.TestCase):
             'data-tab-jump="analytics"',
             'grid-template-columns: repeat(5, minmax(0, 1fr))',
             '.bottom-tabs .tab-btn[data-tab="analytics"] { display: none;',
-            'linear-gradient(135deg, var(--accent-purple), var(--accent-magenta))',
+            '#shiftBtn[data-running="true"]',
             'Functional state utilities retained',
             'UI_REDESIGN_AUDIT.md',
         ]:
@@ -992,8 +992,8 @@ class GigLensStaticAppTests(unittest.TestCase):
 
     def test_current_release_metadata_and_docs_exist(self):
         package = json.loads((PROJECT_ROOT / 'package.json').read_text(encoding='utf-8'))
-        self.assertEqual(package.get('version'), '4.6.0')
-        self.assertIn('v46-safari-reliability', self.service_worker)
+        self.assertEqual(package.get('version'), '4.7.0')
+        self.assertIn('v47-driver-dashboard', self.service_worker)
         self.assertIn('Designed by Tech Phactory Solutions', self.html)
         self.assertIn('app-credit', self.html)
         self.assertIn('maker-line', self.html)
